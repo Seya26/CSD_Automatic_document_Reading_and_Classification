@@ -1,12 +1,15 @@
-"""SQLite storage shared by the pipeline and the Streamlit app (WAL mode)."""
+"""SQLite storage for the document pipeline."""
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
+
+from .schema import OutputRecord, SCHEMA_VERSION
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS documents (
@@ -44,41 +47,18 @@ CREATE TABLE IF NOT EXISTS processing_log (
     message TEXT,
     created_at TEXT NOT NULL
 );
-CREATE TABLE IF NOT EXISTS predictions (
+CREATE TABLE IF NOT EXISTS extractions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     doc_id TEXT NOT NULL REFERENCES documents(doc_id),
     text_version INTEGER NOT NULL,
     model TEXT NOT NULL,
     prompt_version TEXT NOT NULL,
-    status TEXT NOT NULL CHECK (status IN ('auto_accepted', 'needs_review')),
     record_json TEXT NOT NULL,
-    issues_json TEXT NOT NULL,
     usage_json TEXT,
     latency_ms INTEGER,
     created_at TEXT NOT NULL
 );
-CREATE TABLE IF NOT EXISTS reviews (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    doc_id TEXT NOT NULL REFERENCES documents(doc_id),
-    prediction_id INTEGER REFERENCES predictions(id),
-    reviewer TEXT NOT NULL,
-    action TEXT NOT NULL CHECK (action IN ('approve', 'correct', 'discard')),
-    record_json TEXT,
-    created_at TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS ground_truth (
-    doc_id TEXT PRIMARY KEY REFERENCES documents(doc_id),
-    doc_type TEXT NOT NULL,
-    municipality TEXT,
-    number TEXT,
-    date TEXT,
-    subject TEXT,
-    evidence_json TEXT,
-    annotator TEXT,
-    updated_at TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_predictions_doc ON predictions(doc_id, id);
-CREATE INDEX IF NOT EXISTS idx_reviews_doc ON reviews(doc_id, id);
+CREATE INDEX IF NOT EXISTS idx_extractions_doc ON extractions(doc_id, id);
 CREATE INDEX IF NOT EXISTS idx_text_current ON text_versions(doc_id, is_current);
 """
 
@@ -96,8 +76,14 @@ class Database:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self.conn() as c:
-            c.executescript(SCHEMA)
             c.execute("BEGIN IMMEDIATE")
+            new_table = not c.execute("SELECT 1 FROM sqlite_schema WHERE name='extractions'").fetchone()
+            for statement in SCHEMA.split(";"):
+                if statement.strip():
+                    c.execute(statement)
+            if new_table and c.execute("SELECT 1 FROM sqlite_schema WHERE name='predictions'").fetchone():
+                columns = "id,doc_id,text_version,model,prompt_version,record_json,usage_json,latency_ms,created_at"
+                c.execute(f"INSERT INTO extractions ({columns}) SELECT {columns} FROM predictions")
             if not any(row["name"] == "original_name" for row in c.execute("PRAGMA table_info(documents)")):
                 c.execute("ALTER TABLE documents ADD COLUMN original_name TEXT")
 
@@ -189,6 +175,8 @@ class Database:
 
     # ---- log -------------------------------------------------------
     def log(self, doc_id: str | None, stage: str, status: str, message: str = "") -> None:
+        level = {"error": logging.ERROR, "warning": logging.WARNING}.get(status, logging.INFO)
+        logging.getLogger("albo").log(level, "doc=%s stage=%s status=%s %s", doc_id or "-", stage, status, message)
         self.run(
             "INSERT INTO processing_log (doc_id, stage, status, message, created_at) VALUES (?,?,?,?,?)",
             (doc_id, stage, status, message, now()),
@@ -196,17 +184,24 @@ class Database:
 
     # ---- predictions -----------------------------------------------
     def add_prediction(self, *, doc_id: str, text_version: int, model: str, prompt_version: str,
-                       status: str, record: dict, issues: list[dict], usage: dict | None,
-                       latency_ms: int | None) -> int:
+                       record: dict, usage: dict | None, latency_ms: int | None) -> int:
         return self.run(
-            "INSERT INTO predictions (doc_id, text_version, model, prompt_version, status, record_json,"
-            " issues_json, usage_json, latency_ms, created_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
-            (doc_id, text_version, model, prompt_version, status, dumps(record), dumps(issues),
-             dumps(usage) if usage else None, latency_ms, now()),
+            "INSERT INTO extractions (doc_id,text_version,model,prompt_version,record_json,usage_json,latency_ms,created_at)"
+            " VALUES (?,?,?,?,?,?,?,?)",
+            (doc_id, text_version, model, prompt_version, dumps(record), dumps(usage) if usage else None, latency_ms, now()),
         )
 
     def latest_prediction(self, doc_id: str) -> sqlite3.Row | None:
-        return self.one("SELECT * FROM predictions WHERE doc_id = ? ORDER BY id DESC LIMIT 1", (doc_id,))
+        return self.one("SELECT * FROM extractions WHERE doc_id=? ORDER BY id DESC LIMIT 1", (doc_id,))
+
+    def final_records(self) -> list[dict]:
+        records = []
+        for doc in self.list_documents():
+            prediction = self.latest_prediction(doc["doc_id"])
+            if prediction:
+                record = OutputRecord.model_validate_json(prediction["record_json"])
+                records.append(record.model_copy(update={"schema_version": SCHEMA_VERSION}).model_dump(mode="json"))
+        return records
 
     def documents_to_classify(self, model: str, prompt_version: str, force: bool = False) -> list[sqlite3.Row]:
         if force:
@@ -216,56 +211,9 @@ class Database:
             )
         return self.q(
             "SELECT d.* FROM documents d JOIN text_versions t ON t.doc_id = d.doc_id AND t.is_current = 1"
-            " WHERE NOT EXISTS (SELECT 1 FROM predictions p WHERE p.doc_id = d.doc_id"
+            " WHERE NOT EXISTS (SELECT 1 FROM extractions p WHERE p.doc_id = d.doc_id"
             " AND p.text_version = t.version AND p.model = ? AND p.prompt_version = ?) ORDER BY d.doc_id",
             (model, prompt_version),
-        )
-
-    # ---- review queue ----------------------------------------------
-    def review_queue(self) -> list[sqlite3.Row]:
-        """Latest predictions that need review and have not been reviewed yet."""
-        return self.q(
-            "SELECT p.*, d.municipality, d.declared_type FROM predictions p JOIN documents d USING (doc_id)"
-            " WHERE p.id = (SELECT MAX(id) FROM predictions WHERE doc_id = p.doc_id)"
-            " AND p.status = 'needs_review'"
-            " AND NOT EXISTS (SELECT 1 FROM reviews r WHERE r.doc_id = p.doc_id AND r.prediction_id = p.id)"
-            " ORDER BY p.id"
-        )
-
-    def add_review(self, *, doc_id: str, prediction_id: int | None, reviewer: str, action: str,
-                   record: dict | None) -> int:
-        return self.run(
-            "INSERT INTO reviews (doc_id, prediction_id, reviewer, action, record_json, created_at)"
-            " VALUES (?,?,?,?,?,?)",
-            (doc_id, prediction_id, reviewer, action, dumps(record) if record else None, now()),
-        )
-
-    def latest_review(self, doc_id: str) -> sqlite3.Row | None:
-        return self.one("SELECT * FROM reviews WHERE doc_id = ? ORDER BY id DESC LIMIT 1", (doc_id,))
-
-    # ---- ground truth ----------------------------------------------
-    def upsert_ground_truth(self, *, doc_id: str, doc_type: str, municipality: str | None,
-                            number: str | None, date: str | None, subject: str | None,
-                            evidence: dict | None, annotator: str) -> None:
-        self.run(
-            "INSERT INTO ground_truth (doc_id, doc_type, municipality, number, date, subject, evidence_json,"
-            " annotator, updated_at) VALUES (?,?,?,?,?,?,?,?,?)"
-            " ON CONFLICT(doc_id) DO UPDATE SET doc_type=excluded.doc_type, municipality=excluded.municipality,"
-            " number=excluded.number, date=excluded.date, subject=excluded.subject,"
-            " evidence_json=excluded.evidence_json, annotator=excluded.annotator, updated_at=excluded.updated_at",
-            (doc_id, doc_type, municipality, number, date, subject, dumps(evidence or {}), annotator, now()),
-        )
-
-    def get_ground_truth(self, doc_id: str) -> sqlite3.Row | None:
-        return self.one("SELECT * FROM ground_truth WHERE doc_id = ?", (doc_id,))
-
-    def all_ground_truth(self) -> list[sqlite3.Row]:
-        return self.q("SELECT g.*, d.municipality AS doc_municipality FROM ground_truth g JOIN documents d USING (doc_id)")
-
-    def documents_to_annotate(self) -> list[sqlite3.Row]:
-        return self.q(
-            "SELECT d.* FROM documents d WHERE EXISTS (SELECT 1 FROM text_versions t WHERE t.doc_id = d.doc_id)"
-            " AND NOT EXISTS (SELECT 1 FROM ground_truth g WHERE g.doc_id = d.doc_id) ORDER BY d.doc_id"
         )
 
     # ---- stats -----------------------------------------------------
@@ -275,7 +223,5 @@ class Database:
         return {
             "documents": n("SELECT COUNT(*) FROM documents"),
             "with_text": n("SELECT COUNT(DISTINCT doc_id) FROM text_versions"),
-            "predicted": n("SELECT COUNT(DISTINCT doc_id) FROM predictions"),
-            "to_review": len(self.review_queue()),
-            "ground_truth": n("SELECT COUNT(*) FROM ground_truth"),
+            "predicted": n("SELECT COUNT(DISTINCT doc_id) FROM extractions"),
         }

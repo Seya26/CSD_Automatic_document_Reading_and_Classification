@@ -1,13 +1,14 @@
-"""Output record (Gantt task 10): type, fields, evidence, confidence, fields to review."""
+"""Output record (Gantt task 10): type, fields, evidence, confidence."""
 from __future__ import annotations
 
-from typing import Literal
+import re
 
 from pydantic import BaseModel, Field
 
-from .taxonomy import DocType
+from .taxonomy import DETAIL_FIELDS, FIELDS, DocType
+from .values import parse_date
 
-SCHEMA_VERSION = "1.4"
+SCHEMA_VERSION = "2.0"
 
 
 class FieldValue(BaseModel):
@@ -40,13 +41,29 @@ class LLMExtraction(BaseModel):
     esito_votazione: FieldValue = Field(default_factory=FieldValue)
 
 
+def canonicalize(extraction: LLMExtraction) -> LLMExtraction:
+    """Clean values in place: trimmed strings, ISO dates when parsable."""
+    for name in (*FIELDS, *sorted(DETAIL_FIELDS)):
+        field = getattr(extraction, name)
+        if field.value is not None:
+            if name in ("luoghi", "firmatari"):
+                field.value = "\n".join(line.strip() for line in field.value.splitlines() if line.strip()) or None
+            else:
+                field.value = re.sub(r"\s+", " ", field.value).strip() or None
+        if field.evidence is not None:
+            field.evidence = field.evidence.strip() or None
+    if extraction.date.value:
+        iso = parse_date(extraction.date.value)
+        if iso:
+            extraction.date.value = iso
+    return extraction
+
+
 class Provenance(BaseModel):
     model: str | None = None
     prompt_version: str | None = None
     text_version: int | None = None
     created_at: str | None = None
-    reviewer: str | None = None
-    reviewed_at: str | None = None
 
 
 class OutputRecord(LLMExtraction):
@@ -54,8 +71,6 @@ class OutputRecord(LLMExtraction):
 
     schema_version: str = SCHEMA_VERSION
     doc_id: str
-    fields_to_review: list[str] = Field(default_factory=list)
-    status: Literal["auto_accepted", "needs_review", "reviewed"]
     provenance: Provenance = Field(default_factory=Provenance)
 
 

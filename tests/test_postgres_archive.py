@@ -6,7 +6,6 @@ import pytest
 
 from albo.llm import classify_all
 from albo.postgres_archive import archive, publish
-from albo.review_queue import apply_review
 from conftest import FakeClient
 from test_pipeline import build, fake_model
 
@@ -20,10 +19,6 @@ def test_archive_twice(env, tmp_path):
     with psycopg.connect() as conn:
         assert conn.execute("SELECT count(*) FROM archivio_comunale.file_originali WHERE documento_id IS NULL").fetchone()[0] == 5
     classify_all(db, settings, FakeClient(fake_model))
-    for key in ("d2", "d3"):
-        doc_id = ids[key]
-        apply_review(db, doc_id=doc_id, prediction_id=db.latest_prediction(doc_id)["id"],
-                     reviewer="test", action="approve")
     archive(db)
     archive(db)
     with psycopg.connect() as conn:
@@ -39,7 +34,7 @@ def test_archive_twice(env, tmp_path):
             enriched[key] = {"value": value}
         file_id = conn.execute("SELECT id FROM file_originali WHERE encode(sha256,'hex') LIKE %s",
                                (ids["d1"] + "%",)).fetchone()[0]
-        publish(conn, file_id, {"record_json": json.dumps(enriched)}, None)
+        publish(conn, file_id, {"record_json": json.dumps(enriched)})
         row = conn.execute("SELECT b.numero_delibera,b.classifica,"
                            "b.organo_deliberante,b.esito_votazione FROM documenti d JOIN delibere b "
                            "ON b.documento_id=d.id JOIN file_originali f ON f.documento_id=d.id "
@@ -49,7 +44,7 @@ def test_archive_twice(env, tmp_path):
             "SELECT * FROM acquisisci_file(%s,%s,%s)", (b"scan fixture", "scan.pdf", "application/pdf")
         ).fetchone()
         assert not present
-        assert "possibile copia" in publish(conn, scan, db.latest_prediction(ids["d1"]), None)
+        assert "possibile copia" in publish(conn, scan, db.latest_prediction(ids["d1"]))
         assert conn.execute("SELECT documento_id FROM file_originali WHERE id=%s", (scan,)).fetchone() == (None,)
 
 
@@ -63,7 +58,7 @@ def test_publish_determination_mapping():
         record[key] = {"value": value}
     conn.execute.return_value.fetchone.side_effect = [(None,), (42,)]
     conn.execute.return_value.fetchall.return_value = []
-    assert "scheda archiviata" in publish(conn, 1, {"record_json": json.dumps(record)}, None)
+    assert "scheda archiviata" in publish(conn, 1, {"record_json": json.dumps(record)})
     calls = [c.args for c in conn.execute.call_args_list]
     assert any("INSERT INTO documenti(" in c[0] and c[1] == ("determinazione", "Comune di Pesaro", "2026-10-15", "Opposizione avverso verbale") for c in calls)
     assert any("INSERT INTO determinazioni(" in c[0] and c[1] == (42, "2748", "Servizio Ufficio Verbali", "Francesca Muzzini") for c in calls)
@@ -92,8 +87,8 @@ def test_archive_repeated_details(doc_type, collection, lines, table, columns, e
         conn.execute("SET search_path TO archivio_comunale, pg_catalog")
         file_id = conn.execute("SELECT file_id FROM acquisisci_file(%s,%s,%s)",
                                (doc_type.encode(), "esempio.pdf", "application/pdf")).fetchone()[0]
-        assert "scheda archiviata" in publish(conn, file_id, prediction, None)
-        assert "già archiviato" in publish(conn, file_id, prediction, None)
+        assert "scheda archiviata" in publish(conn, file_id, prediction)
+        assert "già archiviato" in publish(conn, file_id, prediction)
         doc_id = conn.execute("SELECT documento_id FROM file_originali WHERE id=%s", (file_id,)).fetchone()[0]
         assert conn.execute(f"SELECT {columns} FROM {table} WHERE documento_id=%s ORDER BY id",
                             (doc_id,)).fetchall() == expected

@@ -1,4 +1,4 @@
-"""Classification and extraction with the LLM (Gantt task 33) + validation + routing (task 35)."""
+"""Classification and extraction with the LLM (Gantt task 33)."""
 from __future__ import annotations
 
 from datetime import datetime, timezone
@@ -7,39 +7,36 @@ from pydantic import ValidationError
 
 from ..config import Settings
 from ..db import Database
-from ..schema import EXTRACTION_TOOL, LLMExtraction, OutputRecord, Provenance
-from ..validator import canonicalize, validate
+from ..schema import EXTRACTION_TOOL, LLMExtraction, OutputRecord, Provenance, canonicalize
 from .client import LLMClient
 from .prompts import PROMPT_VERSION, build_system_prompt, build_user_message, load_fewshot
 
 
 def classify_document(db: Database, settings: Settings, client: LLMClient, doc_id: str,
                       system_prompt: str | None = None) -> str:
-    """Returns 'auto_accepted', 'needs_review' or 'error'."""
+    """Returns 'extracted' or 'error'."""
     doc = db.get_document(doc_id)
     current = db.current_text(doc_id)
     if doc is None or current is None:
         db.log(doc_id, "classify", "error", "No document or no preprocessed text")
         return "error"
     system_prompt = system_prompt or build_system_prompt(load_fewshot(settings.fewshot_file))
+    db.log(doc_id, "classify", "started",
+           f"provider={settings.llm_provider} model={client.model} prompt={PROMPT_VERSION} text_version={current['version']}")
     try:
         result = client.extract(system_prompt, build_user_message(current["text"], settings.llm_max_chars), EXTRACTION_TOOL)
         extraction = canonicalize(LLMExtraction.model_validate(result.data))
     except ValidationError as exc:
-        db.log(doc_id, "classify", "error", f"Invalid model output: {exc.error_count()} errors")
+        errors = exc.errors(include_input=False, include_url=False)
+        details = ", ".join(f"{'.'.join(map(str, e['loc']))}: {e['type']}" for e in errors)
+        db.log(doc_id, "classify", "error", f"Malformed model response: {details}")
         return "error"
     except Exception as exc:  # API errors, missing tool call, ...
         db.log(doc_id, "classify", "error", f"{type(exc).__name__}: {exc}")
         return "error"
 
-    validation = validate(
-        extraction, current["text"], municipality=doc["municipality"],
-        declared_type=doc["declared_type"], conf_threshold=settings.conf_threshold,
-        published_at=doc["published_at"],
-    )
-    status = "auto_accepted" if validation.ok else "needs_review"
     record = OutputRecord(
-        **extraction.model_dump(), doc_id=doc_id, fields_to_review=validation.fields_to_review, status=status,
+        **extraction.model_dump(), doc_id=doc_id,
         provenance=Provenance(
             model=client.model, prompt_version=PROMPT_VERSION, text_version=current["version"],
             created_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -47,11 +44,11 @@ def classify_document(db: Database, settings: Settings, client: LLMClient, doc_i
     )
     db.add_prediction(
         doc_id=doc_id, text_version=current["version"], model=client.model, prompt_version=PROMPT_VERSION,
-        status=status, record=record.model_dump(mode="json"), issues=validation.as_dicts(),
+        record=record.model_dump(mode="json"),
         usage=result.usage, latency_ms=result.latency_ms,
     )
-    db.log(doc_id, "classify", status, f"type={record.doc_type.value} issues={len(validation.issues)}")
-    return status
+    db.log(doc_id, "classify", "extracted", f"model={client.model} type={record.doc_type.value} latency_ms={result.latency_ms}")
+    return "extracted"
 
 
 def classify_all(db: Database, settings: Settings, client: LLMClient, *, force: bool = False,
@@ -60,7 +57,7 @@ def classify_all(db: Database, settings: Settings, client: LLMClient, *, force: 
     if limit:
         docs = docs[:limit]
     system_prompt = build_system_prompt(load_fewshot(settings.fewshot_file))
-    results = {"auto_accepted": 0, "needs_review": 0, "error": 0}
+    results = {"extracted": 0, "error": 0}
     for doc in docs:
         results[classify_document(db, settings, client, doc["doc_id"], system_prompt)] += 1
     return results

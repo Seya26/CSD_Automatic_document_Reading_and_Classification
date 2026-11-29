@@ -15,6 +15,7 @@ def preprocess_document(db: Database, settings: Settings, doc_id: str) -> str:
     doc = db.get_document(doc_id)
     if doc is None:
         raise KeyError(doc_id)
+    db.log(doc_id, "preprocess", "started", "extract PDF text")
     try:
         extraction = extract_pdf(resolve_raw_pdf(doc["raw_path"], settings.raw_dir), settings)
         text = normalize_text(extraction.text)

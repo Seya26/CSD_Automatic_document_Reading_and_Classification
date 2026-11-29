@@ -1,4 +1,4 @@
-"""Normalisation of extracted values, shared by the validator and the evaluation."""
+"""Normalisation of values extracted from municipal documents."""
 from __future__ import annotations
 
 import re

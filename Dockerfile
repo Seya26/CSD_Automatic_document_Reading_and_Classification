@@ -14,12 +14,9 @@ COPY pyproject.toml ./
 COPY src ./src
 RUN pip install ".[postgres]"
 
-COPY app ./app
 COPY config ./config
 
 ENV ALBO_DATA_DIR=/app/data \
     ALBO_CONFIG_DIR=/app/config
 
-EXPOSE 8501
-CMD ["streamlit", "run", "app/streamlit_app.py", \
-     "--server.address=0.0.0.0", "--server.port=8501", "--browser.gatherUsageStats=false"]
+CMD ["python", "-m", "albo", "--help"]

@@ -1,4 +1,4 @@
-"""Export local pipeline PDFs and approved records to the municipal archive."""
+"""Export local pipeline PDFs and extracted records to the municipal archive."""
 from __future__ import annotations
 
 import hashlib
@@ -49,15 +49,17 @@ def store_original(conn: Connection[TupleRow], doc: Row) -> tuple[int, bool]:
     return acquired[0], acquired[1]
 
 
-def publish(conn, file_id, prediction, review):
-    record = json.loads((review or prediction)["record_json"])
+def publish(conn, file_id, prediction):
+    record = json.loads(prediction["record_json"])
     if record["doc_type"] not in TYPES:
         return "categoria fuori archivio"
     category, table = TYPES[record["doc_type"]]
-    fields = [record[key]["value"] for key in ("municipality", "number", "date", "subject")]
+    required = ("municipality", "number", "date", "subject")
+    fields = [record[key]["value"] for key in required]
     fields[2] = parse_date(fields[2])
-    if not all(fields):
-        return "campi obbligatori incompleti"
+    missing = [key for key, value in zip(required, fields) if not value]
+    if missing:
+        return "campi obbligatori mancanti o illeggibili: " + ", ".join(missing)
 
     # Serialize the candidate lookup and insertion across simultaneous exports.
     conn.execute("LOCK TABLE documenti IN SHARE ROW EXCLUSIVE MODE")
@@ -117,15 +119,15 @@ def publish(conn, file_id, prediction, review):
     if linked is not None:
         previous = conn.execute(lookup + " WHERE d.id=%s", (linked,)).fetchone()
         if previous is None or previous[1:6] != (category, *fields):
-            return "conflitto con la scheda approvata"
+            return "conflitto con la scheda archiviata"
         if any(old is not None and new is not None and old != new
                for old, new in zip(previous[6:], details)):
-            return "conflitto con la scheda approvata"
+            return "conflitto con la scheda archiviata"
         if children:
             existing = conn.execute(f"SELECT {child_columns} FROM {child_table} WHERE documento_id=%s",
                                     (linked,)).fetchall()
             if existing and not set(existing).issubset(children):
-                return "conflitto con la scheda approvata"
+                return "conflitto con la scheda archiviata"
         if any(old is None and new is not None for old, new in zip(previous[6:], details)):
             assignments = ", ".join(f"{key}=coalesce({key},%s)" for key in detail_columns)
             conn.execute(f"UPDATE {table} SET {assignments} WHERE documento_id=%s", (*details, linked))
@@ -165,6 +167,8 @@ def archive(db: Database, check: bool = False, *, doc_id: str | None = None) -> 
     dbname = os.getenv("PGDATABASE", "adrc")
     user = os.getenv("PGUSER", "postgres")
     host = os.getenv("PGHOST", "localhost")
+    active_doc = doc_id
+    db.log(doc_id, "archive", "started", f"database={dbname}")
     try:
         try:
             connection = psycopg.connect(dbname=dbname, user=user, host=host, autocommit=True)
@@ -203,19 +207,16 @@ def archive(db: Database, check: bool = False, *, doc_id: str | None = None) -> 
             for doc in docs:
                 if doc is None:
                     raise KeyError(doc_id)
+                active_doc = doc["doc_id"]
                 with conn.transaction():
                     file_id, present = store_original(conn, doc)
                     prediction = db.latest_prediction(doc["doc_id"])
-                    review = db.latest_review(doc["doc_id"])
-                    if review and (not prediction or review["prediction_id"] != prediction["id"]):
-                        review = None
                     status = "originale presente" if present else "originale acquisito"
-                    if review and review["action"] == "discard":
-                        status += ", proposta scartata"
-                    elif prediction and (review or prediction["status"] == "auto_accepted"):
-                        status += ", " + publish(conn, file_id, prediction, review)
-                    elif prediction:
-                        status += ", in revisione"
-                print(f"{doc['doc_id']} -> file {file_id}: {status}")
+                    if prediction:
+                        status += ", " + publish(conn, file_id, prediction)
+                    else:
+                        status += ", estrazione assente"
+                db.log(active_doc, "archive", "completed", f"file_id={file_id} {status}")
     except (psycopg.Error, OSError, ValueError) as exc:
+        db.log(active_doc, "archive", "error", str(exc))
         raise RuntimeError(f"Archivio PostgreSQL: {exc}") from exc

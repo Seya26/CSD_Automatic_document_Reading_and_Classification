@@ -52,11 +52,10 @@ Le modifiche future a uno schema già installato richiederanno una migrazione.
 
 ## Collegare l'app Python
 
-La pipeline e la UI continuano a usare SQLite. Il comando esplicito
+La pipeline usa SQLite per testo, estrazioni e log. Il comando esplicito
 `archive-postgres` copia i PDF acquisiti in `adrc.archivio_comunale`
-e pubblica le schede approvate per le tre categorie supportate. I dati
-specifici non ancora estratti dal classificatore restano nulli. Il testo
-normalizzato e le annotazioni di valutazione rimangono nella pipeline SQLite.
+e pubblica le schede delle tre categorie supportate che contengono i campi richiesti da PostgreSQL. I dati
+specifici non ancora estratti dal classificatore restano nulli.
 
 Con Python 3.11 o successivo, su Windows dalla radice del repository:
 
@@ -91,9 +90,27 @@ La connessione usa localhost, porta 5432, utente postgres e database
 adrc. Per cambiare i parametri usare PGHOST, PGPORT, PGUSER
 e PGDATABASE. La password viene richiesta nel terminale.
 
-Dopo preprocess, classify ed eventuale revisione in Streamlit, ripetere
+Dopo `preprocess` e `classify`, ripetere
 `archive-postgres`. Il comando riusa gli originali a parità di SHA-256,
-segnala le schede approvate successivamente modificate e richiede una
+segnala le schede archiviate successivamente modificate e richiede una
 riconciliazione manuale per sostituire una scheda già pubblicata.
 
-Per aggiornare un archivio esistente, eseguire nel database `adrc` lo script `database/migra_numeri_delibere.sql`. Trasferisce i numeri storici delle delibere nella tabella di dettaglio. Numero documento, classifica, organo ed esito vengono completati quando disponibili in una nuova estrazione approvata. Con Docker lo script di inizializzazione viene eseguito solo su volumi vuoti.
+Per aggiornare un archivio esistente, eseguire nel database `adrc` lo script `database/migra_numeri_delibere.sql`. Trasferisce i numeri storici delle delibere nella tabella di dettaglio. Numero documento, classifica, organo ed esito vengono completati quando disponibili in una nuova estrazione. Con Docker lo script di inizializzazione viene eseguito solo su volumi vuoti.
+
+## Seguire la pipeline
+
+Gli eventi compaiono nel terminale durante il lavoro e restano in SQLite in `processing_log`.
+Per leggere gli ultimi eventi di un documento:
+
+```powershell
+docker compose run --rm pipeline logs --doc-id fe108ba88cb8 --limit 25
+```
+
+La fase `classify` registra provider, modello e versione del prompt all'inizio della richiesta,
+poi categoria e latenza alla risposta. Lo stato `cached` indica il riuso di una predizione.
+Per ripetere la chiamata su un singolo PDF, aggiungere `--force` a `process-file`.
+La fase `archive` riporta l'ID del file e l'esito della scheda, inclusi campi mancanti e conflitti.
+
+Al primo avvio su un database precedente, la pipeline copia le predizioni esistenti nella tabella
+`extractions`, comprese quelle segnalate dal vecchio validatore. Le esportazioni e l'archivio usano
+l'ultima estrazione del documento. Le vecchie annotazioni rimangono nel database storico.

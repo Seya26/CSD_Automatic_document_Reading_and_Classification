@@ -40,6 +40,8 @@ def ingest_bytes(db: Database, settings: Settings, data: bytes, *, municipality:
     if created:
         path.write_bytes(data)
         db.log(doc_id, "ingest", "ok", (source_url or "local") + (" (extracted from P7M)" if unwrapped else ""))
+    else:
+        db.log(doc_id, "ingest", "cached", "PDF already acquired")
     return doc_id, created
 
 

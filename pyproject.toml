@@ -12,12 +12,9 @@ dependencies = [
     "pymupdf>=1.24.3",
     "pytesseract>=0.3.10",
     "pillow>=10",
-    "streamlit>=1.40",
-    "pandas>=2.0",
     "pyyaml>=6.0",
     "requests>=2.31",
     "beautifulsoup4>=4.12",
-    "rapidfuzz>=3.6",
     "asn1crypto>=1.5",
 ]
 
