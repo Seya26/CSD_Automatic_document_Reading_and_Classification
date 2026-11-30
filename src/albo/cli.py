@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 
 from .config import get_settings
-from .db import Database
+from .db import Database, format_log_document
 
 
 def _db() -> tuple[Database, "object"]:
@@ -74,10 +74,12 @@ def cmd_logs(args: argparse.Namespace) -> None:
     db, _ = _db()
     if args.limit < 1:
         raise ValueError("--limit deve essere positivo")
-    where, params = ("WHERE doc_id=?", (args.doc_id,)) if args.doc_id else ("", ())
-    rows = db.q(f"SELECT * FROM processing_log {where} ORDER BY id DESC LIMIT ?", (*params, args.limit))
+    where, params = ("WHERE l.doc_id=?", (args.doc_id,)) if args.doc_id else ("", ())
+    rows = db.q("SELECT l.*, d.original_name, d.raw_path FROM processing_log l "
+                f"LEFT JOIN documents d ON d.doc_id=l.doc_id {where} ORDER BY l.id DESC LIMIT ?", (*params, args.limit))
     for row in reversed(rows):
-        print(f"{row['created_at']} doc={row['doc_id'] or '-'} stage={row['stage']} status={row['status']} {row['message']}")
+        identity = format_log_document(row["doc_id"], row["original_name"], row["raw_path"])
+        print(f"{row['created_at']} {identity} stage={row['stage']} status={row['status']} {row['message']}")
 
 
 def cmd_archive(args: argparse.Namespace) -> None:
@@ -85,6 +87,12 @@ def cmd_archive(args: argparse.Namespace) -> None:
 
     db, _ = _db()
     archive(db, args.check)
+
+
+def cmd_log_last_file_json(_args: argparse.Namespace) -> None:
+    from .postgres_archive import last_file_json
+
+    print(json.dumps(last_file_json(), indent=2, ensure_ascii=False, default=str))
 
 
 def cmd_process_file(args: argparse.Namespace) -> None:
@@ -97,7 +105,9 @@ def cmd_process_file(args: argparse.Namespace) -> None:
 
     db, settings = _db()
     path = Path(args.pdf)
-    doc_id, created = ingest_bytes(db, settings, path.read_bytes(), municipality=args.municipality, original_name=path.name)
+    doc_id, created = ingest_bytes(
+        db, settings, path.read_bytes(), municipality=args.municipality or "", original_name=path.name
+    )
     print(f"1/4 {path.name} ({doc_id}): " + ("acquisito" if created else "già presente"))
 
     def raise_stage_error(stage: str) -> None:
@@ -137,11 +147,16 @@ def main(argv: list[str] | None = None) -> None:
     p = sub.add_parser("process-file", help="process and archive one local PDF")
     p.add_argument("--force", action="store_true", help="repeat classification even for a cached PDF")
     p.add_argument("pdf", type=Path)
-    p.add_argument("--municipality", required=True, help="comune di provenienza")
+    p.add_argument("--municipality", help="optional override; otherwise extracted automatically from the PDF")
     p.set_defaults(func=cmd_process_file)
     p = sub.add_parser("archive-postgres", help="archive originals and extracted records in PostgreSQL")
     p.add_argument("--check", action="store_true", help="check the connection and schema only")
     p.set_defaults(func=cmd_archive)
+
+    sub.add_parser(
+        "log-last-file-json",
+        help="print the latest PostgreSQL file and its related records as JSON",
+    ).set_defaults(func=cmd_log_last_file_json)
 
     p = sub.add_parser("export-schema", help="write the JSON Schema of the output record")
     p.add_argument("--out", default="config/output_record.schema.json")
@@ -154,7 +169,7 @@ def main(argv: list[str] | None = None) -> None:
 
     p = sub.add_parser("ingest-local", help="import PDFs already downloaded by hand")
     p.add_argument("--dir", required=True)
-    p.add_argument("--municipality", required=True, help='display name, e.g. "Comune di Camerino"')
+    p.add_argument("--municipality", help="optional override; otherwise extracted automatically from each PDF")
     p.set_defaults(func=cmd_ingest_local)
 
     p = sub.add_parser("preprocess", help="extract, normalise and store the text")

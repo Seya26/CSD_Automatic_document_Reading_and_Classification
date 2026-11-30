@@ -45,7 +45,8 @@ def ingest_bytes(db: Database, settings: Settings, data: bytes, *, municipality:
     return doc_id, created
 
 
-def ingest_local(db: Database, settings: Settings, folder: Path, municipality: str) -> dict[str, int]:
+def ingest_local(db: Database, settings: Settings, folder: Path,
+                 municipality: str | None = None) -> dict[str, int]:
     """Import PDFs already downloaded by hand. Optional metadata.csv with the columns
     filename, declared_type, published_at, source_url."""
     meta: dict[str, dict] = {}
@@ -59,7 +60,7 @@ def ingest_local(db: Database, settings: Settings, folder: Path, municipality: s
         published = row.get("published_at") or None
         try:
             _, created = ingest_bytes(
-                db, settings, pdf.read_bytes(), municipality=municipality, original_name=pdf.name,
+                db, settings, pdf.read_bytes(), municipality=municipality or "", original_name=pdf.name,
                 declared_type=row.get("declared_type") or None,
                 published_at=parse_date(published) or published,
                 source_url=row.get("source_url") or None,

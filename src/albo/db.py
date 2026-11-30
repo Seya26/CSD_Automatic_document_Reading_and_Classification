@@ -6,7 +6,7 @@ import logging
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any, Iterator
 
 from .schema import OutputRecord, SCHEMA_VERSION
@@ -69,6 +69,14 @@ def now() -> str:
 
 def dumps(obj: Any) -> str:
     return json.dumps(obj, ensure_ascii=False)
+
+
+def format_log_document(doc_id: str | None, original_name: str | None, raw_path: str | None) -> str:
+    identity = f"doc={doc_id or '-'}"
+    if raw_path:
+        stored_name = PureWindowsPath(raw_path).name
+        identity += f" original_name={dumps(original_name) if original_name else '-'} stored_name={dumps(stored_name)}"
+    return identity
 
 
 class Database:
@@ -136,6 +144,15 @@ class Database:
     def get_document(self, doc_id: str) -> sqlite3.Row | None:
         return self.one("SELECT * FROM documents WHERE doc_id = ?", (doc_id,))
 
+    def set_municipality_if_missing(self, doc_id: str, municipality: str | None) -> None:
+        if not municipality:
+            return
+        with self.conn() as c:
+            c.execute(
+                "UPDATE documents SET municipality=? WHERE doc_id=? AND municipality=''",
+                (municipality, doc_id),
+            )
+
     def has_source_url(self, url: str) -> bool:
         return self.one("SELECT 1 FROM documents WHERE source_url = ?", (url,)) is not None
 
@@ -176,11 +193,14 @@ class Database:
     # ---- log -------------------------------------------------------
     def log(self, doc_id: str | None, stage: str, status: str, message: str = "") -> None:
         level = {"error": logging.ERROR, "warning": logging.WARNING}.get(status, logging.INFO)
-        logging.getLogger("albo").log(level, "doc=%s stage=%s status=%s %s", doc_id or "-", stage, status, message)
-        self.run(
-            "INSERT INTO processing_log (doc_id, stage, status, message, created_at) VALUES (?,?,?,?,?)",
-            (doc_id, stage, status, message, now()),
-        )
+        with self.conn() as conn:
+            conn.execute(
+                "INSERT INTO processing_log (doc_id, stage, status, message, created_at) VALUES (?,?,?,?,?)",
+                (doc_id, stage, status, message, now()),
+            )
+            names = conn.execute("SELECT original_name, raw_path FROM documents WHERE doc_id=?", (doc_id,)).fetchone()
+        identity = format_log_document(doc_id, *(names or (None, None)))
+        logging.getLogger("albo").log(level, "%s stage=%s status=%s %s", identity, stage, status, message)
 
     # ---- predictions -----------------------------------------------
     def add_prediction(self, *, doc_id: str, text_version: int, model: str, prompt_version: str,

@@ -72,12 +72,29 @@ def test_process_file_limits_work_to_selected_pdf(env, tmp_path, monkeypatch):
     archived = []
     monkeypatch.setattr("albo.llm.client.OllamaClient", lambda *args: FakeClient(fake_model))
     monkeypatch.setattr("albo.postgres_archive.archive", lambda db, *, doc_id: archived.append(doc_id))
-    main(["process-file", str(path), "--municipality", CAMERINO])
+    main(["process-file", str(path)])
     assert len(archived) == 1
     assert db.get_document(archived[0])["original_name"] == "delibera.pdf"
     assert db.latest_prediction(archived[0])["model"] == "fake-model"
     assert len(db.q("SELECT id FROM extractions")) == 1
     assert len(db.q("SELECT id FROM text_versions")) == 1
+
+
+def test_ingest_local_infers_municipality_without_override(env, tmp_path):
+    from albo.cli import main
+
+    settings, db = env
+    folder = tmp_path / "uploads"
+    folder.mkdir()
+    make_pdf(folder / "delibera.pdf", DOCS["d1"][2])
+
+    main(["ingest-local", "--dir", str(folder)])
+
+    document = db.list_documents()[0]
+    assert document["municipality"] == ""
+    assert preprocess_all(db, settings)["new"] == 1
+    assert classify_all(db, settings, FakeClient(fake_model)) == {"extracted": 1, "error": 0}
+    assert db.get_document(document["doc_id"])["municipality"] == "Comune di Camerino"
 
 
 def build(env, tmp_path):

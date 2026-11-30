@@ -8,6 +8,7 @@ from pydantic import ValidationError
 from ..config import Settings
 from ..db import Database
 from ..schema import EXTRACTION_TOOL, LLMExtraction, OutputRecord, Provenance, canonicalize
+from ..values import canonical_municipality
 from .client import LLMClient
 from .prompts import PROMPT_VERSION, build_system_prompt, build_user_message, load_fewshot
 
@@ -47,6 +48,7 @@ def classify_document(db: Database, settings: Settings, client: LLMClient, doc_i
         record=record.model_dump(mode="json"),
         usage=result.usage, latency_ms=result.latency_ms,
     )
+    db.set_municipality_if_missing(doc_id, canonical_municipality(extraction.municipality.value))
     db.log(doc_id, "classify", "extracted", f"model={client.model} type={record.doc_type.value} latency_ms={result.latency_ms}")
     return "extracted"
 

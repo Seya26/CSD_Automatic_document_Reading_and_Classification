@@ -10,6 +10,17 @@ from conftest import FakeClient
 from test_pipeline import build, fake_model
 
 
+def test_log_last_file_json_command_prints_json(monkeypatch, capsys):
+    from albo.cli import main
+
+    expected = {"file_originali": {"id": 12}, "documenti": {"id": 8}}
+    monkeypatch.setattr("albo.postgres_archive.last_file_json", lambda: expected)
+
+    main(["log-last-file-json"])
+
+    assert json.loads(capsys.readouterr().out) == expected
+
+
 @pytest.mark.skipif(os.getenv("ALBO_TEST_POSTGRES") != "1", reason="requires disposable PostgreSQL")
 def test_archive_twice(env, tmp_path):
     import psycopg
@@ -52,7 +63,7 @@ def test_publish_determination_mapping():
     from unittest.mock import MagicMock
     conn = MagicMock()
     record = {"doc_type": "DETERMINATION"}
-    for key, value in {"municipality": "Comune di Pesaro", "number": "2748", "date": "15/10/2026",
+    for key, value in {"municipality": "Pesaro", "number": "2748", "date": "15/10/2026",
                        "subject": "Opposizione avverso verbale", "numero_documento": "3085",
                        "ufficio_responsabile": "Servizio Ufficio Verbali", "firmatario": "Francesca Muzzini"}.items():
         record[key] = {"value": value}
@@ -63,6 +74,30 @@ def test_publish_determination_mapping():
     assert any("INSERT INTO documenti(" in c[0] and c[1] == ("determinazione", "Comune di Pesaro", "2026-10-15", "Opposizione avverso verbale") for c in calls)
     assert any("INSERT INTO determinazioni(" in c[0] and c[1] == (42, "2748", "Servizio Ufficio Verbali", "Francesca Muzzini") for c in calls)
     assert all("numero_atto" not in c[0] for c in calls)
+
+
+def test_publish_normalizes_existing_ente():
+    from unittest.mock import MagicMock
+
+    conn = MagicMock()
+    record = {
+        "doc_type": "DETERMINATION",
+        "municipality": {"value": "Comune di Pesaro"},
+        "number": {"value": "2748"},
+        "date": {"value": "15/10/2026"},
+        "subject": {"value": "Opposizione avverso verbale"},
+    }
+    conn.execute.return_value.fetchone.side_effect = [
+        (42,),
+        (42, "determinazione", "Pesaro", "2748", "2026-10-15", "Opposizione avverso verbale", None, None),
+    ]
+
+    assert publish(conn, 1, {"record_json": json.dumps(record)}) == "già archiviato"
+    assert any(
+        call.args[0] == "UPDATE documenti SET ente=%s WHERE id=%s"
+        and call.args[1] == ("Comune di Pesaro", 42)
+        for call in conn.execute.call_args_list
+    )
 
 
 @pytest.mark.skipif(os.getenv("ALBO_TEST_POSTGRES") != "1", reason="requires disposable PostgreSQL")

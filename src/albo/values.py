@@ -13,6 +13,9 @@ _ISO = re.compile(r"\b(\d{4})-(\d{1,2})-(\d{1,2})\b")
 _NUMERIC = re.compile(r"\b(\d{1,2})\s*[/.\-]\s*(\d{1,2})\s*[/.\-]\s*(\d{2,4})\b")
 _WORDS = re.compile(r"\b(\d{1,2})\s*(?:°|º)?\s+([A-Za-zàèéìòù]+)\s+(\d{4})\b")
 _NUMBER = re.compile(r"\d+(?:\s*[/\-]\s*\d+)?")
+_MUNICIPALITY_PREFIX = re.compile(
+    r"^(?:comune|citta|città)(?:\s+(?:di|del|della|dei))?(?:\s+|$)", re.IGNORECASE
+)
 
 
 def norm_text(value: str | None) -> str:
@@ -26,7 +29,17 @@ def norm_text(value: str | None) -> str:
 
 def norm_municipality(value: str | None) -> str:
     text = norm_text(value)
-    return re.sub(r"^(comune|citta|città)\s+(di\s+|del\s+|della\s+|dei\s+)?", "", text).strip()
+    return _MUNICIPALITY_PREFIX.sub("", text).strip()
+
+
+def canonical_municipality(value: str | None) -> str | None:
+    """Return a municipality name with the canonical 'Comune di' prefix."""
+    if not value:
+        return None
+    text = unicodedata.normalize("NFKC", value)
+    text = re.sub(r"\s+", " ", text).strip()
+    text = _MUNICIPALITY_PREFIX.sub("", text).strip()
+    return f"Comune di {text}" if text else None
 
 
 def norm_number(value: str | None) -> str:

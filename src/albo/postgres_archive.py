@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 
 from .config import get_settings, resolve_raw_pdf
 from .db import Database
-from .values import parse_date
+from .values import canonical_municipality, norm_municipality, parse_date
 
 if TYPE_CHECKING:
     from psycopg import Connection
@@ -56,6 +56,7 @@ def publish(conn, file_id, prediction):
     category, table = TYPES[record["doc_type"]]
     required = ("municipality", "number", "date", "subject")
     fields = [record[key]["value"] for key in required]
+    fields[0] = canonical_municipality(fields[0])
     fields[2] = parse_date(fields[2])
     missing = [key for key, value in zip(required, fields) if not value]
     if missing:
@@ -118,8 +119,12 @@ def publish(conn, file_id, prediction):
 
     if linked is not None:
         previous = conn.execute(lookup + " WHERE d.id=%s", (linked,)).fetchone()
-        if previous is None or previous[1:6] != (category, *fields):
+        if (previous is None or previous[1] != category
+                or norm_municipality(previous[2]) != norm_municipality(fields[0])
+                or previous[3:6] != tuple(fields[1:])):
             return "conflitto con la scheda archiviata"
+        if previous[2] != fields[0]:
+            conn.execute("UPDATE documenti SET ente=%s WHERE id=%s", (fields[0], linked))
         if any(old is not None and new is not None and old != new
                for old, new in zip(previous[6:], details)):
             return "conflitto con la scheda archiviata"
@@ -134,10 +139,14 @@ def publish(conn, file_id, prediction):
         store_children(linked)
         return "già archiviato"
 
-    candidates = conn.execute(
-        "SELECT id FROM (" + lookup + ") AS atti WHERE categoria=%s AND lower(ente)=lower(%s)"
-        " AND numero=%s AND data=%s ORDER BY id", (category, *fields[:3])
-    ).fetchall()
+    candidates = [
+        row for row in conn.execute(
+            "SELECT id, ente FROM (" + lookup + ") AS atti WHERE categoria=%s"
+            " AND numero=%s AND data=%s ORDER BY id",
+            (category, *fields[1:3]),
+        ).fetchall()
+        if norm_municipality(row[1]) == norm_municipality(fields[0])
+    ]
     if candidates:
         ids = ", ".join(str(row[0]) for row in candidates)
         return f"possibile copia, verificare il collegamento con documento {ids}"
@@ -154,6 +163,97 @@ def publish(conn, file_id, prediction):
     store_children(document_id)
     conn.execute("UPDATE file_originali SET documento_id=%s WHERE id=%s", (document_id, file_id))
     return f"scheda archiviata, documento {document_id}"
+
+
+def _row_as_dict(cursor, row) -> dict[str, object] | None:
+    if row is None:
+        return None
+    return dict(zip((column.name for column in cursor.description), row))
+
+
+def _fetch_one_as_dict(conn, query: str, params: tuple = ()) -> dict[str, object] | None:
+    cursor = conn.execute(query, params)
+    return _row_as_dict(cursor, cursor.fetchone())
+
+
+def _fetch_all_as_dicts(conn, query: str, params: tuple = ()) -> list[dict[str, object]]:
+    cursor = conn.execute(query, params)
+    return [dict(zip((column.name for column in cursor.description), row)) for row in cursor.fetchall()]
+
+
+def last_file_json() -> dict[str, object]:
+    try:
+        import psycopg
+    except ModuleNotFoundError as exc:
+        if exc.name != "psycopg":
+            raise
+        raise RuntimeError('Installa il driver con python -m pip install -e ".[postgres]"') from exc
+
+    dbname = os.getenv("PGDATABASE", "adrc")
+    user = os.getenv("PGUSER", "postgres")
+    host = os.getenv("PGHOST", "localhost")
+    try:
+        try:
+            connection = psycopg.connect(dbname=dbname, user=user, host=host, autocommit=True)
+        except psycopg.OperationalError as exc:
+            if not exc.pgconn or not exc.pgconn.needs_password:
+                raise
+            connection = psycopg.connect(
+                dbname=dbname, user=user, host=host,
+                password=getpass("Password PostgreSQL: "), autocommit=True,
+            )
+        with connection as conn:
+            conn.execute("SET search_path TO archivio_comunale, pg_catalog")
+            file_row = _fetch_one_as_dict(
+                conn,
+                "SELECT id, encode(sha256, 'hex') AS sha256, nome_originale, mime_type,"
+                " acquisito_il, documento_id FROM file_originali ORDER BY id DESC LIMIT 1",
+            )
+            if file_row is None:
+                raise ValueError("Nessun file presente in archivio_comunale.file_originali")
+
+            result: dict[str, object] = {
+                "file_originali": file_row,
+                "documenti": None,
+                "ordinanze": None,
+                "determinazioni": None,
+                "delibere": None,
+                "ordinanze_luoghi": [],
+                "delibere_firmatari": [],
+                "email_allegati": _fetch_all_as_dicts(
+                    conn,
+                    "SELECT * FROM email_allegati WHERE file_id=%s ORDER BY email_id, posizione",
+                    (file_row["id"],),
+                ),
+                "email": _fetch_all_as_dicts(
+                    conn,
+                    "SELECT e.* FROM email e WHERE EXISTS "
+                    "(SELECT 1 FROM email_allegati ea WHERE ea.email_id=e.id AND ea.file_id=%s) ORDER BY e.id",
+                    (file_row["id"],),
+                ),
+            }
+            document_id = file_row["documento_id"]
+            if document_id is not None:
+                result["documenti"] = _fetch_one_as_dict(
+                    conn, "SELECT * FROM documenti WHERE id=%s", (document_id,)
+                )
+                for _, table in TYPES.values():
+                    result[table] = _fetch_one_as_dict(
+                        conn, f"SELECT * FROM {table} WHERE documento_id=%s", (document_id,)
+                    )
+                if result["ordinanze"] is not None:
+                    result["ordinanze_luoghi"] = _fetch_all_as_dicts(
+                        conn, "SELECT * FROM ordinanze_luoghi WHERE documento_id=%s ORDER BY id",
+                        (document_id,),
+                    )
+                if result["delibere"] is not None:
+                    result["delibere_firmatari"] = _fetch_all_as_dicts(
+                        conn, "SELECT * FROM delibere_firmatari WHERE documento_id=%s ORDER BY id",
+                        (document_id,),
+                    )
+            return result
+    except (psycopg.Error, OSError, ValueError) as exc:
+        raise RuntimeError(f"Archivio PostgreSQL: {exc}") from exc
 
 
 def archive(db: Database, check: bool = False, *, doc_id: str | None = None) -> None:

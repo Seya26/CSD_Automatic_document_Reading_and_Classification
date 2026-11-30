@@ -34,6 +34,18 @@ Per verificare gli atti archiviati:
 docker compose exec postgres psql -U postgres -d adrc -c "SELECT d.id, d.categoria, coalesce(b.numero_delibera,t.numero_determinazione,o.numero_ordinanza) AS numero_atto, d.data_atto FROM archivio_comunale.documenti d LEFT JOIN archivio_comunale.delibere b ON b.documento_id=d.id LEFT JOIN archivio_comunale.determinazioni t ON t.documento_id=d.id LEFT JOIN archivio_comunale.ordinanze o ON o.documento_id=d.id ORDER BY d.id DESC LIMIT 5;"
 ```
 
+Per stampare in JSON l'ultimo file acquisito e i record collegati (documento,
+tabella di dettaglio, eventuali luoghi/firmatari ed email):
+
+```powershell
+docker compose run --rm --build pipeline log-last-file-json
+
+.\.venv\Scripts\python.exe -m albo log-last-file-json
+```
+
+Le chiavi del JSON corrispondono ai nomi delle tabelle e delle colonne; il
+contenuto binario del PDF è escluso.
+
 ## Creare il database ADRC
 
 Dalla radice del repository, con PostgreSQL avviato (versione verificata: 18)
@@ -56,6 +68,8 @@ La pipeline usa SQLite per testo, estrazioni e log. Il comando esplicito
 `archive-postgres` copia i PDF acquisiti in `adrc.archivio_comunale`
 e pubblica le schede delle tre categorie supportate che contengono i campi richiesti da PostgreSQL. I dati
 specifici non ancora estratti dal classificatore restano nulli.
+Il campo `documenti.ente` viene salvato con il prefisso `Comune di`, anche se
+l'estrazione restituisce soltanto il nome della città.
 
 Con Python 3.11 o successivo, su Windows dalla radice del repository:
 
@@ -76,15 +90,24 @@ Il terminale mostra il testo estratto in numero
 di pagine e caratteri, la categoria proposta, i campi e l'esito in PostgreSQL.
 
 ```powershell
-.\.venv\Scripts\python.exe -m albo process-file "D:\esempi\atto.pdf" --municipality "Comune di Pesaro"
+.\.venv\Scripts\python.exe -m albo process-file "D:\esempi\atto.pdf"
 ```
+
+Se `--municipality` non viene fornito, il comune viene estratto dal PDF e
+registrato dopo la classificazione. È possibile specificarlo come override.
 
 Per archiviare i PDF di una cartella locale su Windows:
 
 ```powershell
-.\.venv\Scripts\python.exe -m albo ingest-local --dir 'D:\cartella-dei-pdf' --municipality 'Comune di Pesaro'
+.\.venv\Scripts\python.exe -m albo ingest-local --dir 'D:\cartella-dei-pdf'
+.\.venv\Scripts\python.exe -m albo preprocess
+.\.venv\Scripts\python.exe -m albo classify
 .\.venv\Scripts\python.exe -m albo archive-postgres
 ```
+
+`ingest-local` importa tutti i PDF direttamente contenuti nella cartella;
+il comune viene ricavato da ciascun PDF durante la classificazione. Si può
+usare `--municipality` per assegnare un valore comune a tutti i file importati.
 
 La connessione usa localhost, porta 5432, utente postgres e database
 adrc. Per cambiare i parametri usare PGHOST, PGPORT, PGUSER

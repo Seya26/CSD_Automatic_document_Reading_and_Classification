@@ -1,6 +1,6 @@
 import pytest
 
-from albo.values import norm_municipality, norm_number, parse_date
+from albo.values import canonical_municipality, norm_municipality, norm_number, parse_date
 
 
 @pytest.mark.parametrize("raw,expected", [
@@ -35,6 +35,19 @@ def test_norm_number(raw, expected):
 
 def test_norm_municipality_ignores_prefix_and_case():
     assert norm_municipality("COMUNE DI CAMERINO") == norm_municipality("Camerino") == "camerino"
+
+
+@pytest.mark.parametrize("raw,expected", [
+    ("Pesaro", "Comune di Pesaro"),
+    ("Comune di Pesaro", "Comune di Pesaro"),
+    ("COMUNE DI PESARO", "Comune di PESARO"),
+    ("Città di Pesaro", "Comune di Pesaro"),
+    ("  Pesaro   ", "Comune di Pesaro"),
+    ("Comune di ", None),
+    (None, None),
+])
+def test_canonical_municipality_adds_single_prefix(raw, expected):
+    assert canonical_municipality(raw) == expected
 
 
 def test_all_dates_and_number_tokens():
