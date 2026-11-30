@@ -14,10 +14,34 @@ from albo.evaluation import evaluate
 from albo.review_queue import apply_review, final_records
 from albo.taxonomy import FIELDS, DocType
 
-st.set_page_config(page_title="Albo – validazione", page_icon="📄", layout="wide")
+import style as ui
+
+st.set_page_config(page_title="Albo pretorio · revisione", page_icon="📄", layout="wide")
 
 LABELS = {"municipality": "Comune", "number": "Numero", "date": "Data dell'atto", "subject": "Oggetto"}
 TYPES = [t.value for t in DocType]
+LABELS["doc_type"] = "Tipo di atto"
+
+# Plain-language explanation of each validator code (the validator's own message is the fallback).
+ISSUE_TEXT = {
+    "uncertain_type": "Il modello non è riuscito a decidere il tipo di atto.",
+    "low_confidence": "Il modello non è abbastanza sicuro di questo valore.",
+    "missing_evidence": "Manca il passaggio del testo che giustifica il valore.",
+    "evidence_not_found": "Il passaggio citato non compare nel testo: il valore potrebbe essere inventato.",
+    "value_not_in_evidence": "Il valore non è contenuto nel passaggio che lo giustifica.",
+    "missing_value": "Valore obbligatorio per questo tipo di atto, ma non trovato.",
+    "bad_format": "Il valore non ha un formato valido.",
+    "bad_length": "La lunghezza dell'oggetto non è plausibile.",
+    "date_in_future": "La data dell'atto è nel futuro.",
+    "date_after_publication": "La data dell'atto è successiva alla data di pubblicazione.",
+    "date_from_cited_act": "La data sembra riferita a un altro atto citato nel testo.",
+    "declared_type_mismatch": "Il tipo trovato è diverso da quello dichiarato dall'albo.",
+    "municipality_mismatch": "Il comune nel testo è diverso da quello dell'albo.",
+}
+STAT_LABELS = {"documents": "Documenti", "with_text": "Con testo estratto", "predicted": "Classificati",
+               "to_review": "Da rivedere", "ground_truth": "Annotati"}
+FIELD_COLUMNS = {"predicted": "Estratti", "correct": "Corretti", "ground_truth_present": "Presenti nel testo",
+                 "precision": "Precisione", "recall": "Copertura"}
 
 
 @st.cache_resource
@@ -26,18 +50,6 @@ def get_db() -> Database:
 
 
 # ---------------------------------------------------------------- helpers
-def show_text(text: str, snippets: list[str | None] = ()) -> None:
-    """Document text with the model's evidence highlighted (exact matches only)."""
-    body = html.escape(text)
-    for snippet in sorted({s for s in snippets if s and len(s) >= 4}, key=len, reverse=True):
-        escaped = html.escape(snippet)
-        body = body.replace(escaped, f"<mark>{escaped}</mark>")
-    st.html(
-        '<div style="white-space:pre-wrap;font-family:monospace;font-size:0.85rem;max-height:70vh;'
-        f'overflow:auto;border:1px solid #ccc;padding:0.75rem;border-radius:6px">{body}</div>'
-    )
-
-
 def show_pdf(path: str, key: str) -> None:
     with pymupdf.open(path) as pdf:
         page_no = st.number_input("Pagina", 1, len(pdf), 1, key=f"page_{key}") if len(pdf) > 1 else 1
@@ -46,12 +58,8 @@ def show_pdf(path: str, key: str) -> None:
 
 def document_view(db: Database, doc_id: str, snippets: list[str | None] = ()) -> None:
     doc = db.get_document(doc_id)
-    st.caption(
-        f"{doc['municipality']} · tipo dichiarato dall'albo: {doc['declared_type'] or '—'} · "
-        f"pubblicato: {doc['published_at'] or '—'}"
-        + (f" · [fonte]({doc['source_url']})" if doc["source_url"] else "")
-    )
-    show_text(db.current_text(doc_id)["text"], snippets)
+    ui.meta(doc)
+    ui.sheet(db.current_text(doc_id)["text"], snippets)
     with st.expander("Mostra il PDF originale"):
         show_pdf(doc["raw_path"], doc_id)
 
@@ -60,46 +68,47 @@ def document_view(db: Database, doc_id: str, snippets: list[str | None] = ()) ->
 def page_review(db: Database, reviewer: str) -> None:
     queue = db.review_queue()
     if not queue:
-        st.success("Nessun documento in coda di revisione.")
+        ui.empty_state("Coda vuota", "Tutti i documenti classificati sono stati accettati o rivisti. "
+                       "Quando lanci una nuova classificazione, quelli dubbi compaiono qui.")
         return
     municipalities = sorted({r["municipality"] for r in queue})
     chosen = st.sidebar.multiselect("Filtra per comune", municipalities, default=municipalities)
     queue = [r for r in queue if r["municipality"] in chosen]
     if not queue:
-        st.info("Nessun documento per i filtri selezionati.")
+        ui.empty_state("Nessun documento per questi filtri", "Aggiungi un comune dal filtro nella barra laterale.")
         return
     labels = {
         r["doc_id"]: f"{r['doc_id']} · {r['municipality']} · {json.loads(r['record_json'])['doc_type']}"
         for r in queue
     }
-    st.caption(f"{len(queue)} documenti in coda")
-    doc_id = st.selectbox("Documento", list(labels), format_func=labels.get)
+    ui.counter(len(queue), "documenti da rivedere" if len(queue) != 1 else "documento da rivedere")
+    doc_id = st.selectbox("Documento", list(labels), format_func=labels.get, label_visibility="collapsed")
     row = next(r for r in queue if r["doc_id"] == doc_id)
     record, issues = json.loads(row["record_json"]), json.loads(row["issues_json"])
 
-    left, right = st.columns([3, 2])
+    threshold = get_settings().conf_threshold
+    left, right = st.columns([3, 2], gap="large")
     with left:
         evidence = [record.get("type_evidence")] + [record[f]["evidence"] for f in FIELDS]
         document_view(db, doc_id, evidence)
     with right:
-        st.subheader("Verifica")
+        st.markdown('<p class="panel-title">Cosa controllare</p>', unsafe_allow_html=True)
         for issue in issues:
-            st.warning(f"**{issue['field']}** — {issue['message']}", icon="⚠️")
+            name = LABELS.get(issue["field"], issue["field"])
+            st.markdown(f'<div class="issue"><span><b>{name}</b>: {ISSUE_TEXT.get(issue["code"], issue["message"])}</span></div>', unsafe_allow_html=True)
         with st.form(f"review_{doc_id}"):
             doc_type = st.selectbox("Tipo di atto", TYPES, index=TYPES.index(record["doc_type"]), key=f"{doc_id}_type")
-            st.caption(f"confidenza {record['type_confidence']:.2f}"
-                       + (f" · evidenza: «{record['type_evidence']}»" if record.get("type_evidence") else ""))
+            ui.confidence(record["type_confidence"], record.get("type_evidence"), threshold)
             values: dict[str, str] = {}
             for name in FIELDS:
                 field = record[name]
-                label = ("⚠️ " if name in record["fields_to_review"] else "") + LABELS[name]
+                label = LABELS[name] + ("  (da controllare)" if name in record["fields_to_review"] else "")
                 widget = st.text_area if name == "subject" else st.text_input
                 values[name] = widget(label, field["value"] or "", key=f"{doc_id}_{name}")
-                st.caption(f"confidenza {field['confidence']:.2f}"
-                           + (f" · evidenza: «{field['evidence']}»" if field["evidence"] else ""))
+                ui.confidence(field["confidence"], field["evidence"], threshold)
             save, discard = st.columns(2)
-            do_save = save.form_submit_button("💾 Salva e passa al prossimo", type="primary")
-            do_discard = discard.form_submit_button("🗑️ Scarta (non è un atto valido)")
+            do_save = save.form_submit_button("Salva e passa al prossimo", type="primary", width="stretch")
+            do_discard = discard.form_submit_button("Scarta documento", width="stretch")
         if do_save or do_discard:
             if not reviewer:
                 st.error("Inserisci il tuo nome nella barra laterale.")
@@ -118,36 +127,35 @@ def page_review(db: Database, reviewer: str) -> None:
 
 # ---------------------------------------------------------------- annotation
 def page_annotate(db: Database, annotator: str) -> None:
-    st.info("Annota guardando solo il documento: la predizione del modello non viene mostrata, "
-            "per non influenzare la ground truth.")
     only_todo = st.sidebar.checkbox("Solo documenti da annotare", value=True)
     docs = db.documents_to_annotate() if only_todo else [d for d in db.list_documents() if db.current_text(d["doc_id"])]
     if not docs:
-        st.success("Nessun documento da annotare.")
+        ui.empty_state("Tutto annotato", "Non ci sono documenti in attesa di annotazione. "
+                       "Togli il filtro nella barra laterale per rivedere quelli già annotati.")
         return
     done = {g["doc_id"] for g in db.all_ground_truth()}
-    labels = {d["doc_id"]: f"{'✓ ' if d['doc_id'] in done else ''}{d['doc_id']} · {d['municipality']}" for d in docs}
-    st.caption(f"{len(done)} annotati · {len(docs)} nella lista")
-    doc_id = st.selectbox("Documento", list(labels), format_func=labels.get)
+    labels = {d["doc_id"]: f"{'Annotato · ' if d['doc_id'] in done else ''}{d['doc_id']} · {d['municipality']}" for d in docs}
+    ui.counter(len(done), f"annotati · {len(docs)} nella lista")
+    doc_id = st.selectbox("Documento", list(labels), format_func=labels.get, label_visibility="collapsed")
     existing = db.get_ground_truth(doc_id)
     evidence_old = json.loads(existing["evidence_json"]) if existing and existing["evidence_json"] else {}
 
-    left, right = st.columns([3, 2])
+    left, right = st.columns([3, 2], gap="large")
     with left:
         document_view(db, doc_id)
     with right:
-        st.subheader("Annotazione")
+        st.markdown('<p class="panel-title">Annotazione</p>', unsafe_allow_html=True)
         with st.form(f"annotate_{doc_id}"):
             current_type = existing["doc_type"] if existing else DocType.OTHER.value
             doc_type = st.selectbox("Tipo di atto", TYPES[:-1], index=TYPES[:-1].index(current_type), key=f"a_{doc_id}_type")
-            st.caption("UNCERTAIN non è ammesso nella ground truth: se il tipo è davvero dubbio, discutine con il gruppo.")
+            st.caption("Il tipo \"incerto\" non è ammesso nella ground truth: se il dubbio è reale, decidete insieme.")
             values, evidence = {}, {}
             for name in FIELDS:
                 widget = st.text_area if name == "subject" else st.text_input
                 values[name] = widget(LABELS[name], (existing[name] if existing else "") or "", key=f"a_{doc_id}_{name}")
                 evidence[name] = st.text_input(f"Evidenza · {LABELS[name].lower()}", evidence_old.get(name, ""),
                                                key=f"a_{doc_id}_{name}_ev")
-            submitted = st.form_submit_button("💾 Salva annotazione", type="primary")
+            submitted = st.form_submit_button("Salva annotazione", type="primary", width="stretch")
         if submitted:
             if not annotator:
                 st.error("Inserisci il tuo nome nella barra laterale.")
@@ -166,13 +174,13 @@ def page_annotate(db: Database, annotator: str) -> None:
 
 # ---------------------------------------------------------------- metrics
 def page_metrics(db: Database) -> None:
-    st.subheader("Stato della pipeline")
+    st.markdown('<p class="panel-title">Stato della pipeline</p>', unsafe_allow_html=True)
     stats = db.stats()
     cols = st.columns(len(stats))
     for col, (name, value) in zip(cols, stats.items()):
-        col.metric(name.replace("_", " "), value)
+        col.metric(STAT_LABELS.get(name, name.replace("_", " ")), value)
 
-    st.subheader("Valutazione sulla ground truth")
+    st.markdown('<p class="panel-title" style="margin-top:1.8rem">Valutazione sulla ground truth</p>', unsafe_allow_html=True)
     municipalities = db.municipalities()
     c1, c2 = st.columns(2)
     only = c1.selectbox("Solo questo comune (test held-out)", [None] + municipalities, format_func=lambda x: x or "—")
@@ -180,45 +188,57 @@ def page_metrics(db: Database) -> None:
     report = evaluate(db, only=only, exclude=exclude)
     overall = report["overall"]
     if not overall.get("n"):
-        st.info("Servono documenti con ground truth e predizione per calcolare le metriche.")
+        ui.empty_state("Ancora niente da misurare", "Servono documenti con annotazione e con una previsione del modello.")
     else:
         fmt = lambda x: "n/d" if x is None else f"{x:.1%}"
         m = st.columns(4)
         m[0].metric("Accuratezza tipo", fmt(overall["classification_accuracy"]))
         m[1].metric("Precisione campi", fmt(overall["field_precision_micro"]))
-        m[2].metric("Straight-through rate", fmt(overall["straight_through_rate"]))
-        m[3].metric("Precisione degli auto-accettati", fmt(overall["straight_through_precision"]))
-        st.dataframe(pd.DataFrame(overall["fields"]).T, use_container_width=True)
+        m[2].metric("Accettati senza revisione", fmt(overall["straight_through_rate"]))
+        m[3].metric("Corretti tra gli accettati", fmt(overall["straight_through_precision"]))
+        st.dataframe(pd.DataFrame(overall["fields"]).T.rename(index=LABELS, columns=FIELD_COLUMNS), width="stretch")
         st.caption("Matrice di confusione (righe = ground truth, colonne = predizione)")
-        st.dataframe(pd.DataFrame(report["confusion_matrix"]).T, use_container_width=True)
+        st.dataframe(pd.DataFrame(report["confusion_matrix"]).T, width="stretch")
         for title, key in (("Per comune", "by_municipality"), ("Per tipo di documento", "by_document_type")):
             st.caption(title)
             frame = pd.DataFrame(
                 {k: {c: v[c] for c in ("n", "classification_accuracy", "field_precision_micro", "straight_through_rate")}
                  for k, v in report[key].items()}
             ).T
-            st.dataframe(frame, use_container_width=True)
+            st.dataframe(frame, width="stretch")
 
-    st.subheader("Esporta")
+    st.markdown('<p class="panel-title" style="margin-top:1.8rem">Esporta</p>', unsafe_allow_html=True)
     records = final_records(db)
     payload = "\n".join(json.dumps(r, ensure_ascii=False) for r in records)
-    st.download_button(f"Record finali ({len(records)}) · JSON Lines", payload, "final_records.jsonl", "application/jsonl")
+    st.download_button(f"Record finali ({len(records)}) · JSON Lines", payload, "final_records.jsonl", "application/jsonl", type="primary")
 
 
 # ---------------------------------------------------------------- main
+PAGES = {
+    "Coda di revisione": ("Coda di revisione",
+                          "Controlla i documenti su cui il sistema non è sicuro. Il testo evidenziato è quello che ha usato per decidere."),
+    "Annotazione": ("Annotazione ground truth",
+                    "Annota guardando solo il documento. La previsione del modello non è visibile, per non influenzarti."),
+    "Metriche": ("Metriche", "Quanto lavoro risparmia il sistema e quanto sono corrette le sue risposte."),
+}
+
+
 def main() -> None:
+    ui.inject()
     db = get_db()
-    st.sidebar.title("📄 Albo pretorio")
-    person = st.sidebar.text_input("Il tuo nome", key="person")
-    mode = st.sidebar.radio("Modalità", ["Coda di revisione", "Annotazione ground truth", "Metriche"])
+    st.sidebar.markdown('<div class="brand">Albo pretorio<small>Lettura e classificazione degli atti</small></div>',
+                        unsafe_allow_html=True)
+    st.sidebar.write("")
+    mode = st.sidebar.radio("Sezione", list(PAGES), label_visibility="collapsed")
+    st.sidebar.write("")
+    person = st.sidebar.text_input("Il tuo nome", key="person", placeholder="Nome e cognome",
+                                   help="Serve per registrare chi ha rivisto o annotato ogni documento.")
+    ui.page_head(*PAGES[mode])
     if mode == "Coda di revisione":
-        st.title("Coda di revisione")
         page_review(db, person.strip())
-    elif mode == "Annotazione ground truth":
-        st.title("Annotazione ground truth")
+    elif mode == "Annotazione":
         page_annotate(db, person.strip())
     else:
-        st.title("Metriche")
         page_metrics(db)
 
 

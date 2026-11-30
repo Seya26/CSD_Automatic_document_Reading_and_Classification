@@ -15,6 +15,7 @@ COPY src ./src
 RUN pip install .
 
 COPY app ./app
+COPY .streamlit ./.streamlit
 COPY config ./config
 
 ENV ALBO_DATA_DIR=/app/data \
