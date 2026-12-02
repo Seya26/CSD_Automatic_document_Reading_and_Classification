@@ -4,10 +4,11 @@ from __future__ import annotations
 import csv
 import hashlib
 import re
+from tempfile import NamedTemporaryFile
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
-from ..config import Settings
+from ..config import Settings, resolve_raw_pdf
 from ..db import Database
 from ..values import parse_date
 from .adapters import build_adapter
@@ -32,13 +33,25 @@ def ingest_bytes(db: Database, settings: Settings, data: bytes, *, municipality:
     folder = settings.raw_dir / slugify(municipality)
     folder.mkdir(parents=True, exist_ok=True)
     path = folder / f"{doc_id}.pdf"
-    created = db.add_document(
-        doc_id=doc_id, sha256=sha, municipality=municipality, declared_type=declared_type,
-        published_at=published_at, source_url=source_url, raw_path=str(path),
-        original_name=original_name if original_name != path.name else None,
-    )
+    with db.conn() as conn:
+        created = db.add_document(
+            conn, doc_id=doc_id, sha256=sha, municipality=municipality, declared_type=declared_type,
+            published_at=published_at, source_url=source_url, raw_path=str(path),
+            original_name=original_name if original_name != path.name else None,
+        )
+        if not created:
+            row = conn.execute("SELECT raw_path FROM documents WHERE sha256=?", (sha,)).fetchone()
+            path = resolve_raw_pdf(row["raw_path"], settings.raw_dir)
+        if created or not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != sha:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
+                temporary = Path(tmp.name)
+            try:
+                temporary.write_bytes(data)
+                temporary.replace(path)
+            finally:
+                temporary.unlink(missing_ok=True)
     if created:
-        path.write_bytes(data)
         db.log(doc_id, "ingest", "ok", (source_url or "local") + (" (extracted from P7M)" if unwrapped else ""))
     else:
         db.log(doc_id, "ingest", "cached", "PDF already acquired")
@@ -77,10 +90,13 @@ def run_ingest(db: Database, settings: Settings, slug: str, limit: int | None = 
     adapter = build_adapter(slug, settings)
     counts = {"added": 0, "duplicates": 0, "skipped": 0, "errors": 0}
     for remote in adapter.list_documents(limit):
-        if db.has_source_url(remote.url):
-            counts["duplicates"] += 1
-            continue
         try:
+            known = db.one("SELECT raw_path, sha256 FROM documents WHERE source_url=?", (remote.url,))
+            if known:
+                stored = resolve_raw_pdf(known["raw_path"], settings.raw_dir)
+                if stored.is_file() and hashlib.sha256(stored.read_bytes()).hexdigest() == known["sha256"]:
+                    counts["duplicates"] += 1
+                    continue
             data = adapter.download(remote)
             filename = Path(unquote(urlsplit(remote.url).path)).name
             _, created = ingest_bytes(

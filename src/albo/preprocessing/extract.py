@@ -41,19 +41,17 @@ def extract_pdf(path: Path | str, settings: Settings) -> Extraction:
     pages: list[str] = []
     methods: list[str] = []
     warnings: list[str] = []
-    ocr_ok = True
     with pymupdf.open(path) as doc:
         for page in doc:
             text = page.get_text("text", sort=True)
-            if len(text.strip()) >= settings.ocr_min_chars_per_page or not ocr_ok:
+            if len(text.strip()) >= settings.ocr_min_chars_per_page:
                 pages.append(text)
                 methods.append("text")
                 continue
             try:
                 ocr_text = ocr_page(page, settings.ocr_lang)
-            except OCRUnavailable as exc:
-                ocr_ok = False
-                warnings.append(f"OCR unavailable ({exc}); scanned pages kept as-is")
+            except Exception as exc:
+                warnings.append(f"Page {page.number + 1}: OCR unavailable ({exc})")
                 pages.append(text)
                 methods.append("text")
                 continue

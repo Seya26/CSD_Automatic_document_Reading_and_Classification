@@ -69,6 +69,7 @@ def test_process_file_limits_work_to_selected_pdf(env, tmp_path, monkeypatch):
     ingest_local(db, settings, folder, CAMERINO)
     assert {doc["original_name"] for doc in db.list_documents()} == {"delibera.pdf", "altro.pdf"}
     db.run("UPDATE documents SET original_name=NULL")  # previously imported PDFs
+    monkeypatch.setattr("albo.postgres_archive.original_archived", lambda digest: False)
     archived = []
     monkeypatch.setattr("albo.llm.client.OllamaClient", lambda *args: FakeClient(fake_model))
     monkeypatch.setattr("albo.postgres_archive.archive", lambda db, *, doc_id: archived.append(doc_id))
@@ -144,3 +145,97 @@ def test_previous_predictions_imported_once(env, tmp_path):
         assert len(upgraded.final_records()) == len(ids)
         assert len(upgraded.q("SELECT id FROM extractions")) == len(ids)
         assert len(upgraded.q("SELECT id FROM predictions")) == len(ids)
+
+
+def test_ingest_retry_restores_pdf(env, monkeypatch):
+    from pathlib import Path
+    from albo.ingestion.ingest import ingest_bytes
+    import pytest
+
+    settings, db = env
+    data = b"%PDF-1.7\n"
+    def fail_replace(*args):
+        raise OSError("simulated write failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "replace", fail_replace)
+        with pytest.raises(OSError):
+            ingest_bytes(db, settings, data, municipality="Pesaro")
+    assert db.list_documents() == []
+    doc_id, created = ingest_bytes(db, settings, data, municipality="Pesaro")
+    assert created
+    stored = Path(db.get_document(doc_id)["raw_path"])
+    for damaged in (None, b"partial"):
+        if damaged is None:
+            stored.unlink()
+        else:
+            stored.write_bytes(damaged)
+        assert ingest_bytes(db, settings, data, municipality="") == (doc_id, False)
+        assert stored.read_bytes() == data
+
+
+def test_new_text_requires_new_prediction(env, tmp_path):
+    settings, db, ids = build(env, tmp_path)
+    client = FakeClient(fake_model)
+    classify_all(db, settings, client)
+    doc_id = next(iter(ids.values()))
+    current = dict(db.current_text(doc_id))
+    db.add_text_version(doc_id, **{k: current[k] for k in (
+        "extractor", "extraction_method", "normalizer_version", "pseudonymised",
+        "n_pages", "n_chars", "text_sha256", "text",
+    )})
+    assert db.latest_prediction(doc_id) is None
+    assert doc_id not in {record["doc_id"] for record in db.final_records()}
+    assert classify_all(db, settings, client)["extracted"] == 1
+    assert db.latest_prediction(doc_id)["text_version"] == current["version"] + 1
+
+
+def test_archived_reimport_stops_before_ingestion(env, tmp_path, monkeypatch):
+    from albo.cli import main
+    _, db = env
+    path = make_pdf(tmp_path / "duplicate.pdf", DOCS["d1"][2])
+    monkeypatch.setattr("albo.postgres_archive.original_archived", lambda digest: True)
+    main(["process-file", str(path), "--municipality", "Pesaro"])
+    assert db.list_documents() == []
+
+
+def test_partial_ocr_and_explicit_municipality(env, tmp_path, monkeypatch):
+    import pymupdf
+    from albo.ingestion.ingest import ingest_bytes
+    settings, db = env
+    path = tmp_path / "mixed.pdf"
+    with pymupdf.open() as pdf:
+        pdf.new_page()
+        pdf.new_page()
+        pdf.save(path)
+    def ocr(page, lang):
+        if page.number == 0:
+            raise OSError("unreadable")
+        return DOCS["d1"][2]
+    monkeypatch.setattr("albo.preprocessing.extract.ocr_page", ocr)
+    doc_id, _ = ingest_bytes(db, settings, path.read_bytes(), municipality="Pesaro")
+    assert preprocess_all(db, settings)["new"] == 1
+    assert classify_all(db, settings, FakeClient(fake_model))["extracted"] == 1
+    assert db.final_records()[0]["municipality"]["value"] == "Comune di Pesaro"
+    assert db.get_document(doc_id)["needs_review"] == 0
+    assert db.one("SELECT 1 FROM processing_log WHERE message LIKE 'Page 1: OCR unavailable%'")
+
+
+def test_failed_classification_archives_original_and_requests_review(env, tmp_path, monkeypatch):
+    import pytest
+    from albo.cli import main
+    _, db = env
+    path = make_pdf(tmp_path / "incomplete.pdf", DOCS["d1"][2])
+    def incomplete(user):
+        return {**fake_model(user), "date": field(None)}
+    archived = []
+    monkeypatch.setattr("albo.postgres_archive.original_archived", lambda digest: False)
+    monkeypatch.setattr("albo.llm.client.create_client", lambda settings: FakeClient(incomplete))
+    monkeypatch.setattr("albo.postgres_archive.archive", lambda db, doc_id: archived.append(doc_id))
+    with pytest.raises(SystemExit) as exc:
+        main(["process-file", str(path)])
+    assert exc.value.code == 1
+    doc, = db.list_documents()
+    assert archived == [doc["doc_id"]]
+    assert doc["needs_review"] == 1
+    assert db.final_records() == []

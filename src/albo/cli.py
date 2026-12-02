@@ -103,29 +103,48 @@ def cmd_process_file(args: argparse.Namespace) -> None:
     from .postgres_archive import archive
     from .preprocessing.store import preprocess_document
 
-    db, settings = _db()
+    import hashlib
+    from .ingestion.p7m import extract_p7m, is_pdf
+    from .postgres_archive import original_archived
+
     path = Path(args.pdf)
+    data = path.read_bytes()
+    pdf = data if is_pdf(data) else extract_p7m(data)
+    if not args.force and original_archived(hashlib.sha256(pdf).digest()):
+        print(f"{path.name}: originale già archiviato")
+        return
+    db, settings = _db()
     doc_id, created = ingest_bytes(
-        db, settings, path.read_bytes(), municipality=args.municipality or "", original_name=path.name
+        db, settings, data, municipality=args.municipality or "", original_name=path.name
     )
+    override = (args.municipality or "").strip()
+    changed_override = bool(override and db.get_document(doc_id)["explicit_municipality"] != override)
+    if changed_override:
+        db.run("UPDATE documents SET municipality=?, explicit_municipality=? WHERE doc_id=?",
+               (override, override, doc_id))
     print(f"1/4 {path.name} ({doc_id}): " + ("acquisito" if created else "già presente"))
 
     def raise_stage_error(stage: str) -> None:
         entry = db.one("SELECT message FROM processing_log WHERE doc_id=? AND stage=? AND status='error'"
                        " ORDER BY id DESC LIMIT 1", (doc_id, stage))
-        raise RuntimeError(f"{stage}: {entry['message'] if entry else 'errore'}")
+        archive(db, doc_id=doc_id)
+        raise RuntimeError(f"Supervisione tecnica richiesta. {stage}: {entry['message'] if entry else 'errore'}")
 
     if preprocess_document(db, settings, doc_id) == "error":
         raise_stage_error("preprocess")
     current = db.current_text(doc_id)
     print(f"2/4 {current['extraction_method']}: {current['n_pages']} pagine, {current['n_chars']} caratteri")
     prediction = db.latest_prediction(doc_id)
-    if (not args.force and prediction and prediction["text_version"] == current["version"]
+    if (not args.force and not changed_override and not db.get_document(doc_id)["needs_review"] and prediction and prediction["text_version"] == current["version"]
             and prediction["model"] == settings.classification_model and prediction["prompt_version"] == PROMPT_VERSION):
         db.log(doc_id, "classify", "cached", f"model={prediction['model']} prediction={prediction['id']}")
         print("3/4 Classificazione già disponibile")
     else:
-        client = create_client(settings)
+        try:
+            client = create_client(settings)
+        except (RuntimeError, ValueError) as exc:
+            db.log(doc_id, "classify", "error", str(exc))
+            raise_stage_error("classify")
         print(f"3/4 Classificazione con {client.model}...", flush=True)
         if classify_document(db, settings, client, doc_id) == "error":
             raise_stage_error("classify")

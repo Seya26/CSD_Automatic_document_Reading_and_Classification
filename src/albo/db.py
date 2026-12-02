@@ -16,6 +16,8 @@ CREATE TABLE IF NOT EXISTS documents (
     doc_id TEXT PRIMARY KEY,
     sha256 TEXT NOT NULL UNIQUE,
     municipality TEXT NOT NULL,
+    explicit_municipality TEXT,
+    needs_review INTEGER NOT NULL DEFAULT 0,
     declared_type TEXT,
     published_at TEXT,
     source_url TEXT,
@@ -95,6 +97,16 @@ class Database:
             if not any(row["name"] == "original_name" for row in c.execute("PRAGMA table_info(documents)")):
                 c.execute("ALTER TABLE documents ADD COLUMN original_name TEXT")
 
+            columns = {r["name"] for r in c.execute("PRAGMA table_info(documents)")}
+            if "explicit_municipality" not in columns:
+                c.execute("ALTER TABLE documents ADD COLUMN explicit_municipality TEXT")
+                for row in c.execute("SELECT doc_id, raw_path, municipality FROM documents WHERE municipality != ''"):
+                    if PureWindowsPath(row["raw_path"]).parent.name != "unknown":
+                        c.execute("UPDATE documents SET explicit_municipality=? WHERE doc_id=?",
+                                  (row["municipality"], row["doc_id"]))
+            if "needs_review" not in columns:
+                c.execute("ALTER TABLE documents ADD COLUMN needs_review INTEGER NOT NULL DEFAULT 0")
+
     @contextmanager
     def conn(self) -> Iterator[sqlite3.Connection]:
         c = sqlite3.connect(self.path, timeout=30)
@@ -123,34 +135,31 @@ class Database:
             return c.execute(sql, params).lastrowid or 0
 
     # ---- documents -------------------------------------------------
-    def add_document(self, *, doc_id: str, sha256: str, municipality: str, raw_path: str,
+    def add_document(self, c: sqlite3.Connection, *, doc_id: str, sha256: str, municipality: str, raw_path: str,
                      declared_type: str | None = None, published_at: str | None = None,
                      source_url: str | None = None, original_name: str | None = None) -> bool:
         """Insert a document; return False if the same file (sha256) is already stored."""
-        with self.conn() as c:
-            result = c.execute(
-                "INSERT INTO documents (doc_id, sha256, municipality, declared_type, published_at,"
-                " source_url, raw_path, ingested_at, original_name) VALUES (?,?,?,?,?,?,?,?,?)"
-                " ON CONFLICT(sha256) DO NOTHING",
-                (doc_id, sha256, municipality, declared_type, published_at, source_url, raw_path, now(), original_name),
-            )
-            if result.rowcount:
-                return True
-            if original_name:
-                c.execute("UPDATE documents SET original_name=? WHERE sha256=? AND original_name IS NULL",
-                          (original_name, sha256))
-            return False
+        result = c.execute(
+            "INSERT INTO documents (doc_id, sha256, municipality, declared_type, published_at,"
+            " source_url, raw_path, ingested_at, original_name, explicit_municipality) VALUES (?,?,?,?,?,?,?,?,?,?)"
+            " ON CONFLICT(sha256) DO NOTHING",
+            (doc_id, sha256, municipality, declared_type, published_at, source_url, raw_path, now(), original_name, municipality.strip() or None),
+        )
+        if result.rowcount:
+            return True
+        if original_name:
+            c.execute("UPDATE documents SET original_name=? WHERE sha256=? AND original_name IS NULL",
+                      (original_name, sha256))
+        return False
 
     def get_document(self, doc_id: str) -> sqlite3.Row | None:
         return self.one("SELECT * FROM documents WHERE doc_id = ?", (doc_id,))
 
-    def set_municipality_if_missing(self, doc_id: str, municipality: str | None) -> None:
-        if not municipality:
-            return
+    def update_inferred_municipality(self, doc_id: str, municipality: str | None) -> None:
         with self.conn() as c:
             c.execute(
-                "UPDATE documents SET municipality=? WHERE doc_id=? AND municipality=''",
-                (municipality, doc_id),
+                "UPDATE documents SET municipality=? WHERE doc_id=? AND explicit_municipality IS NULL",
+                (municipality or "", doc_id),
             )
 
     def has_source_url(self, url: str) -> bool:
@@ -198,6 +207,10 @@ class Database:
                 "INSERT INTO processing_log (doc_id, stage, status, message, created_at) VALUES (?,?,?,?,?)",
                 (doc_id, stage, status, message, now()),
             )
+            if stage in ("preprocess", "classify") and status == "error":
+                conn.execute("UPDATE documents SET needs_review=1 WHERE doc_id=?", (doc_id,))
+            elif stage == "classify" and status == "extracted":
+                conn.execute("UPDATE documents SET needs_review=0 WHERE doc_id=?", (doc_id,))
             names = conn.execute("SELECT original_name, raw_path FROM documents WHERE doc_id=?", (doc_id,)).fetchone()
         identity = format_log_document(doc_id, *(names or (None, None)))
         logging.getLogger("albo").log(level, "%s stage=%s status=%s %s", identity, stage, status, message)
@@ -212,13 +225,17 @@ class Database:
         )
 
     def latest_prediction(self, doc_id: str) -> sqlite3.Row | None:
-        return self.one("SELECT * FROM extractions WHERE doc_id=? ORDER BY id DESC LIMIT 1", (doc_id,))
+        return self.one(
+            "SELECT e.* FROM extractions e JOIN text_versions t ON t.doc_id=e.doc_id"
+            " AND t.version=e.text_version AND t.is_current=1 WHERE e.doc_id=? ORDER BY e.id DESC LIMIT 1",
+            (doc_id,),
+        )
 
     def final_records(self) -> list[dict]:
         records = []
         for doc in self.list_documents():
             prediction = self.latest_prediction(doc["doc_id"])
-            if prediction:
+            if prediction and not doc["needs_review"]:
                 record = OutputRecord.model_validate_json(prediction["record_json"])
                 records.append(record.model_copy(update={"schema_version": SCHEMA_VERSION}).model_dump(mode="json"))
         return records
@@ -231,7 +248,7 @@ class Database:
             )
         return self.q(
             "SELECT d.* FROM documents d JOIN text_versions t ON t.doc_id = d.doc_id AND t.is_current = 1"
-            " WHERE NOT EXISTS (SELECT 1 FROM extractions p WHERE p.doc_id = d.doc_id"
+            " WHERE d.needs_review=1 OR NOT EXISTS (SELECT 1 FROM extractions p WHERE p.doc_id = d.doc_id"
             " AND p.text_version = t.version AND p.model = ? AND p.prompt_version = ?) ORDER BY d.doc_id",
             (model, prompt_version),
         )

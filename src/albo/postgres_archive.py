@@ -49,14 +49,14 @@ def store_original(conn: Connection[TupleRow], doc: Row) -> tuple[int, bool]:
     return acquired[0], acquired[1]
 
 
-def publish(conn, file_id, prediction):
+def publish(conn, file_id, prediction, explicit_municipality=None):
     record = json.loads(prediction["record_json"])
     if record["doc_type"] not in TYPES:
         return "categoria fuori archivio"
     category, table = TYPES[record["doc_type"]]
     required = ("municipality", "number", "date", "subject")
     fields = [record[key]["value"] for key in required]
-    fields[0] = canonical_municipality(fields[0])
+    fields[0] = canonical_municipality(explicit_municipality or fields[0])
     fields[2] = parse_date(fields[2])
     missing = [key for key, value in zip(required, fields) if not value]
     if missing:
@@ -181,6 +181,32 @@ def _fetch_all_as_dicts(conn, query: str, params: tuple = ()) -> list[dict[str, 
     return [dict(zip((column.name for column in cursor.description), row)) for row in cursor.fetchall()]
 
 
+def _connect(psycopg, dbname, user, host):
+    try:
+        return psycopg.connect(dbname=dbname, user=user, host=host, autocommit=True)
+    except psycopg.OperationalError as exc:
+        if not exc.pgconn or not exc.pgconn.needs_password:
+            raise
+        return psycopg.connect(
+            dbname=dbname, user=user, host=host,
+            password=getpass("Password PostgreSQL: "), autocommit=True,
+        )
+
+
+def original_archived(digest: bytes) -> bool:
+    try:
+        import psycopg
+    except ModuleNotFoundError as exc:
+        raise RuntimeError("Installa il driver PostgreSQL psycopg") from exc
+    try:
+        with _connect(psycopg, os.getenv("PGDATABASE", "adrc"), os.getenv("PGUSER", "postgres"),
+                      os.getenv("PGHOST", "localhost")) as conn:
+            return conn.execute("SELECT 1 FROM archivio_comunale.file_originali WHERE sha256=%s",
+                                (digest,)).fetchone() is not None
+    except psycopg.Error as exc:
+        raise RuntimeError(f"Archivio PostgreSQL: {exc}") from exc
+
+
 def last_file_json() -> dict[str, object]:
     try:
         import psycopg
@@ -193,16 +219,7 @@ def last_file_json() -> dict[str, object]:
     user = os.getenv("PGUSER", "postgres")
     host = os.getenv("PGHOST", "localhost")
     try:
-        try:
-            connection = psycopg.connect(dbname=dbname, user=user, host=host, autocommit=True)
-        except psycopg.OperationalError as exc:
-            if not exc.pgconn or not exc.pgconn.needs_password:
-                raise
-            connection = psycopg.connect(
-                dbname=dbname, user=user, host=host,
-                password=getpass("Password PostgreSQL: "), autocommit=True,
-            )
-        with connection as conn:
+        with _connect(psycopg, dbname, user, host) as conn:
             conn.execute("SET search_path TO archivio_comunale, pg_catalog")
             file_row = _fetch_one_as_dict(
                 conn,
@@ -270,16 +287,7 @@ def archive(db: Database, check: bool = False, *, doc_id: str | None = None) -> 
     active_doc = doc_id
     db.log(doc_id, "archive", "started", f"database={dbname}")
     try:
-        try:
-            connection = psycopg.connect(dbname=dbname, user=user, host=host, autocommit=True)
-        except psycopg.OperationalError as exc:
-            if not exc.pgconn or not exc.pgconn.needs_password:
-                raise
-            connection = psycopg.connect(
-                dbname=dbname, user=user, host=host,
-                password=getpass("Password PostgreSQL: "), autocommit=True,
-            )
-        with connection as conn:
+        with _connect(psycopg, dbname, user, host) as conn:
             conn.execute("SET search_path TO archivio_comunale, pg_catalog")
             expected = {"ordinanze_luoghi", "delibere_firmatari", "documenti", "file_originali", "email", "email_allegati", *[t for _, t in TYPES.values()]}
             actual = conn.execute(
@@ -312,11 +320,18 @@ def archive(db: Database, check: bool = False, *, doc_id: str | None = None) -> 
                     file_id, present = store_original(conn, doc)
                     prediction = db.latest_prediction(doc["doc_id"])
                     status = "originale presente" if present else "originale acquisito"
-                    if prediction:
-                        status += ", " + publish(conn, file_id, prediction)
+                    review = bool(doc["needs_review"])
+                    if prediction and not review:
+                        outcome = publish(conn, file_id, prediction, doc["explicit_municipality"])
+                        status += ", " + outcome
+                        review = not (outcome.startswith("scheda archiviata") or outcome in
+                                      ("già archiviato", "categoria fuori archivio"))
                     else:
                         status += ", estrazione assente"
-                db.log(active_doc, "archive", "completed", f"file_id={file_id} {status}")
+                if review:
+                    db.run("UPDATE documents SET needs_review=1 WHERE doc_id=?", (active_doc,))
+                    status += ", supervisione tecnica richiesta"
+                db.log(active_doc, "archive", "warning" if review else "completed", f"file_id={file_id} {status}")
     except (psycopg.Error, OSError, ValueError) as exc:
         db.log(active_doc, "archive", "error", str(exc))
         raise RuntimeError(f"Archivio PostgreSQL: {exc}") from exc

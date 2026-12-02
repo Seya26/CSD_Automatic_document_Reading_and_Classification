@@ -7,8 +7,9 @@ from pydantic import ValidationError
 
 from ..config import Settings
 from ..db import Database
-from ..schema import EXTRACTION_TOOL, LLMExtraction, OutputRecord, Provenance, canonicalize
-from ..values import canonical_municipality
+from ..schema import FieldValue, EXTRACTION_TOOL, LLMExtraction, OutputRecord, Provenance, canonicalize
+from ..taxonomy import CORE_TYPES, FIELDS, DocType
+from ..values import canonical_municipality, parse_date
 from .client import LLMClient
 from .prompts import PROMPT_VERSION, build_system_prompt, build_user_message, load_fewshot
 
@@ -27,6 +28,15 @@ def classify_document(db: Database, settings: Settings, client: LLMClient, doc_i
     try:
         result = client.extract(system_prompt, build_user_message(current["text"], settings.llm_max_chars), EXTRACTION_TOOL)
         extraction = canonicalize(LLMExtraction.model_validate(result.data))
+        if doc["explicit_municipality"]:
+            extraction.municipality = FieldValue(value=canonical_municipality(doc["explicit_municipality"]))
+        if extraction.doc_type == DocType.UNCERTAIN:
+            raise ValueError("Categoria incerta: supervisione tecnica richiesta")
+        if extraction.doc_type in CORE_TYPES:
+            missing = [key for key in FIELDS if not getattr(extraction, key).value]
+            if missing or not parse_date(extraction.date.value):
+                raise ValueError("Supervisione tecnica richiesta: campi mancanti o illeggibili: "
+                                 + ", ".join(missing or ["date"]))
     except ValidationError as exc:
         errors = exc.errors(include_input=False, include_url=False)
         details = ", ".join(f"{'.'.join(map(str, e['loc']))}: {e['type']}" for e in errors)
@@ -48,7 +58,7 @@ def classify_document(db: Database, settings: Settings, client: LLMClient, doc_i
         record=record.model_dump(mode="json"),
         usage=result.usage, latency_ms=result.latency_ms,
     )
-    db.set_municipality_if_missing(doc_id, canonical_municipality(extraction.municipality.value))
+    db.update_inferred_municipality(doc_id, canonical_municipality(extraction.municipality.value))
     db.log(doc_id, "classify", "extracted", f"model={client.model} type={record.doc_type.value} latency_ms={result.latency_ms}")
     return "extracted"
 
