@@ -86,43 +86,64 @@ def page_review(db: Database, reviewer: str) -> None:
     row = next(r for r in queue if r["doc_id"] == doc_id)
     record, issues = json.loads(row["record_json"]), json.loads(row["issues_json"])
 
-    threshold = get_settings().conf_threshold
     left, right = st.columns([3, 2], gap="large")
     with left:
         evidence = [record.get("type_evidence")] + [record[f]["evidence"] for f in FIELDS]
         document_view(db, doc_id, evidence)
     with right:
-        st.markdown('<p class="panel-title">Cosa controllare</p>', unsafe_allow_html=True)
-        for issue in issues:
-            name = LABELS.get(issue["field"], issue["field"])
-            st.markdown(f'<div class="issue"><span><b>{name}</b>: {ISSUE_TEXT.get(issue["code"], issue["message"])}</span></div>', unsafe_allow_html=True)
-        with st.form(f"review_{doc_id}"):
-            doc_type = st.selectbox("Tipo di atto", TYPES, index=TYPES.index(record["doc_type"]), key=f"{doc_id}_type")
-            ui.confidence(record["type_confidence"], record.get("type_evidence"), threshold)
-            values: dict[str, str] = {}
+        fixing = st.session_state.get(f"fix_{doc_id}", False)
+        if issues:
+            st.markdown('<p class="panel-title">Cosa controllare</p>', unsafe_allow_html=True)
+            for issue in issues:
+                name = LABELS.get(issue["field"], issue["field"])
+                st.markdown(f'<div class="issue"><span><b>{name}</b>: {ISSUE_TEXT.get(issue["code"], issue["message"])}</span></div>',
+                            unsafe_allow_html=True)
+        if not fixing:
+            st.markdown('<p class="panel-title" style="margin-top:1rem">Il sistema ha letto</p>', unsafe_allow_html=True)
+            ui.proposal("Tipo di atto", ui.TYPE_NAMES.get(record["doc_type"], record["doc_type"]),
+                        record.get("type_evidence"))
             for name in FIELDS:
                 field = record[name]
-                label = LABELS[name] + ("  (da controllare)" if name in record["fields_to_review"] else "")
-                widget = st.text_area if name == "subject" else st.text_input
-                values[name] = widget(label, field["value"] or "", key=f"{doc_id}_{name}")
-                ui.confidence(field["confidence"], field["evidence"], threshold)
-            save, discard = st.columns(2)
-            do_save = save.form_submit_button("Salva e passa al prossimo", type="primary", width="stretch")
-            do_discard = discard.form_submit_button("Scarta documento", width="stretch")
-        if do_save or do_discard:
-            if not reviewer:
-                st.error("Inserisci il tuo nome nella barra laterale.")
-                return
-            if do_discard:
-                action = "discard"
-            else:
-                changed = doc_type != record["doc_type"] or any(
-                    (values[f].strip() or None) != record[f]["value"] for f in FIELDS
-                )
-                action = "correct" if changed else "approve"
-            apply_review(db, doc_id=doc_id, prediction_id=row["id"], reviewer=reviewer, action=action,
-                         doc_type=doc_type, values=values)
-            st.rerun()
+                ui.proposal(LABELS[name], field["value"], field["evidence"], flagged=name in record["fields_to_review"])
+            ok, no = st.columns(2)
+            if ok.button("OK, è corretto", type="primary", width="stretch", key=f"ok_{doc_id}"):
+                if not reviewer:
+                    st.error("Inserisci il tuo nome nella barra laterale.")
+                else:
+                    apply_review(db, doc_id=doc_id, prediction_id=row["id"], reviewer=reviewer, action="approve")
+                    st.rerun()
+            if no.button("No, correggi", width="stretch", key=f"no_{doc_id}"):
+                st.session_state[f"fix_{doc_id}"] = True
+                st.rerun()
+        else:
+            st.markdown('<p class="panel-title" style="margin-top:1rem">Correggi i campi</p>', unsafe_allow_html=True)
+            with st.form(f"review_{doc_id}"):
+                doc_type = st.selectbox("Tipo di atto", TYPES, index=TYPES.index(record["doc_type"]), key=f"{doc_id}_type")
+                values: dict[str, str] = {}
+                for name in FIELDS:
+                    label = LABELS[name] + ("  (da controllare)" if name in record["fields_to_review"] else "")
+                    widget = st.text_area if name == "subject" else st.text_input
+                    values[name] = widget(label, record[name]["value"] or "", key=f"{doc_id}_{name}")
+                save, discard = st.columns(2)
+                do_save = save.form_submit_button("Salva correzione", type="primary", width="stretch")
+                do_discard = discard.form_submit_button("Scarta documento", width="stretch")
+            if st.button("Torna indietro", key=f"back_{doc_id}"):
+                st.session_state[f"fix_{doc_id}"] = False
+                st.rerun()
+            if do_save or do_discard:
+                if not reviewer:
+                    st.error("Inserisci il tuo nome nella barra laterale.")
+                    return
+                if do_discard:
+                    action = "discard"
+                else:
+                    changed = doc_type != record["doc_type"] or any(
+                        (values[f].strip() or None) != record[f]["value"] for f in FIELDS
+                    )
+                    action = "correct" if changed else "approve"
+                apply_review(db, doc_id=doc_id, prediction_id=row["id"], reviewer=reviewer, action=action,
+                             doc_type=doc_type, values=values)
+                st.rerun()
 
 
 # ---------------------------------------------------------------- annotation

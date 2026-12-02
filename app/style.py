@@ -77,11 +77,15 @@ section[data-testid="stSidebar"] label p { font-size: .85rem; opacity: .9; }
 .issue::before { content: ""; flex: 0 0 4px; border-radius: 2px; background: var(--flag); }
 .issue span { flex: 1; }
 .issue b { font-weight: 600; }
-.conf { display: flex; align-items: center; gap: .55rem; margin: -.35rem 0 1rem; font-size: .78rem; color: var(--muted); }
-.conf .bar { flex: 0 0 64px; height: 6px; background: var(--tint); border-radius: 3px; overflow: hidden; }
-.conf .bar i { display: block; height: 100%; border-radius: 3px; }
-.conf .ev { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-style: italic; }
-.conf.ok .bar i { background: var(--ok); } .conf.mid .bar i { background: var(--flag); } .conf.low .bar i { background: var(--bad); }
+
+/* ---- what the system read: one row per value ---- */
+.proposal { display: flex; justify-content: space-between; align-items: baseline; gap: 1rem; padding: .55rem 0 .15rem;
+            border-top: 1px solid var(--line); }
+.proposal .k { color: var(--muted); font-size: .85rem; flex: 0 0 auto; }
+.proposal .v { font-weight: 600; text-align: right; overflow-wrap: anywhere; }
+.proposal .v.none { color: var(--muted); font-weight: 400; font-style: italic; }
+.tag { background: var(--flag-bg); color: var(--flag); border-radius: 999px; font-size: .72rem; font-weight: 600; padding: .05rem .5rem; margin-left: .4rem; }
+.ev-line { color: var(--muted); font-size: .78rem; font-style: italic; margin: 0 0 .5rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 /* ---- counters ---- */
 .counter { display: flex; align-items: baseline; gap: .6rem; margin: .2rem 0 .8rem; }
@@ -126,12 +130,17 @@ def counter(value: int, label: str) -> None:
     st.markdown(f'<div class="counter"><b>{value}</b><span>{html.escape(label)}</span></div>', unsafe_allow_html=True)
 
 
-def confidence(value: float, evidence: str | None, threshold: float) -> None:
-    level = "ok" if value >= threshold else "mid" if value >= 0.5 else "low"
-    text = f'<span class="ev" title="{html.escape(evidence)}">«{html.escape(evidence)}»</span>' if evidence else '<span class="ev">nessuna evidenza</span>'
-    st.markdown(
-        f'<div class="conf {level}"><span class="bar"><i style="width:{max(2, round(value * 100))}%"></i></span>'
-        f'<span>{value:.2f}</span>{text}</div>', unsafe_allow_html=True)
+TYPE_NAMES = {"DELIBERATION": "Deliberazione", "DETERMINATION": "Determinazione", "ORDINANCE": "Ordinanza",
+              "OTHER": "Altro atto", "UNCERTAIN": "Incerto"}
+
+
+def proposal(label: str, value: str | None, evidence: str | None, flagged: bool = False) -> None:
+    """One value proposed by the system, read-only, with the passage of the text it comes from."""
+    shown = f'<span class="v">{html.escape(value)}</span>' if value else '<span class="v none">non trovato</span>'
+    tag = '<span class="tag">da controllare</span>' if flagged else ""
+    note = f'<div class="ev-line" title="{html.escape(evidence)}">«{html.escape(evidence)}»</div>' if evidence else ""
+    st.markdown(f'<div class="proposal"><span class="k">{html.escape(label)}{tag}</span>{shown}</div>{note}',
+                unsafe_allow_html=True)
 
 
 def sheet(text: str, snippets=()) -> None:
