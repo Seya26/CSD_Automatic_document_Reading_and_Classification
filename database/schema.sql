@@ -15,7 +15,7 @@ CREATE TABLE email (
 
 CREATE TABLE documenti (
     id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    categoria text NOT NULL CHECK (categoria IN ('ordinanza','determinazione','delibera')),
+    categoria text NOT NULL CHECK (categoria IN ('ordinanza','determinazione','delibera','Altro')),
     ente text,
     data_atto date,
     oggetto text,
@@ -29,11 +29,20 @@ CREATE TABLE file_originali (
     sha256 bytea GENERATED ALWAYS AS (sha256(contenuto)) STORED UNIQUE,
     nome_originale text NOT NULL,
     mime_type text NOT NULL,
+    da_revisionare boolean NOT NULL DEFAULT true,
     acquisito_il timestamptz NOT NULL DEFAULT now(),
     -- NULL fino all'identificazione dell'atto, anche in caso di OCR incerto.
     documento_id bigint REFERENCES documenti
 );
 CREATE INDEX file_per_documento ON file_originali(documento_id);
+
+CREATE TABLE archivio_comunale.buste_firmate (
+    sha256 bytea GENERATED ALWAYS AS (sha256(contenuto)) STORED PRIMARY KEY,
+    file_pdf_id bigint NOT NULL REFERENCES archivio_comunale.file_originali,
+    nome_originale text NOT NULL,
+    contenuto bytea NOT NULL
+);
+CREATE INDEX buste_per_pdf ON archivio_comunale.buste_firmate(file_pdf_id);
 
 CREATE TABLE email_allegati (
     email_id bigint NOT NULL REFERENCES email,
@@ -43,6 +52,11 @@ CREATE TABLE email_allegati (
     PRIMARY KEY (email_id, posizione)
 );
 CREATE INDEX email_per_file ON email_allegati(file_id);
+
+CREATE TABLE altro (
+    documento_id bigint PRIMARY KEY REFERENCES documenti(id),
+    sottocategoria text
+);
 
 CREATE TABLE ordinanze (
     documento_id bigint PRIMARY KEY,

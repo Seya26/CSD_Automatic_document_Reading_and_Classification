@@ -20,11 +20,17 @@ CREATE TABLE IF NOT EXISTS documents (
     needs_review INTEGER NOT NULL DEFAULT 0,
     declared_type TEXT,
     published_at TEXT,
-    source_url TEXT,
     raw_path TEXT NOT NULL,
     original_name TEXT,
     ingested_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS signed_envelopes (
+    sha256 TEXT PRIMARY KEY,
+    doc_id TEXT NOT NULL REFERENCES documents(doc_id),
+    original_name TEXT NOT NULL,
+    content BLOB NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_signed_envelopes_doc ON signed_envelopes(doc_id);
 CREATE TABLE IF NOT EXISTS text_versions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     doc_id TEXT NOT NULL REFERENCES documents(doc_id),
@@ -137,13 +143,14 @@ class Database:
     # ---- documents -------------------------------------------------
     def add_document(self, c: sqlite3.Connection, *, doc_id: str, sha256: str, municipality: str, raw_path: str,
                      declared_type: str | None = None, published_at: str | None = None,
-                     source_url: str | None = None, original_name: str | None = None) -> bool:
+                     original_name: str | None = None) -> bool:
         """Insert a document; return False if the same file (sha256) is already stored."""
         result = c.execute(
             "INSERT INTO documents (doc_id, sha256, municipality, declared_type, published_at,"
-            " source_url, raw_path, ingested_at, original_name, explicit_municipality) VALUES (?,?,?,?,?,?,?,?,?,?)"
+            " raw_path, ingested_at, original_name, explicit_municipality)"
+            " VALUES (?,?,?,?,?,?,?,?,?)"
             " ON CONFLICT(sha256) DO NOTHING",
-            (doc_id, sha256, municipality, declared_type, published_at, source_url, raw_path, now(), original_name, municipality.strip() or None),
+            (doc_id, sha256, municipality, declared_type, published_at, raw_path, now(), original_name, municipality.strip() or None),
         )
         if result.rowcount:
             return True
@@ -161,9 +168,6 @@ class Database:
                 "UPDATE documents SET municipality=? WHERE doc_id=? AND explicit_municipality IS NULL",
                 (municipality or "", doc_id),
             )
-
-    def has_source_url(self, url: str) -> bool:
-        return self.one("SELECT 1 FROM documents WHERE source_url = ?", (url,)) is not None
 
     def list_documents(self, municipality: str | None = None) -> list[sqlite3.Row]:
         if municipality:

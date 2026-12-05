@@ -40,13 +40,17 @@ def test_norm_municipality_ignores_prefix_and_case():
 @pytest.mark.parametrize("raw,expected", [
     ("Pesaro", "Comune di Pesaro"),
     ("Comune di Pesaro", "Comune di Pesaro"),
-    ("COMUNE DI PESARO", "Comune di PESARO"),
+    ("COMUNE DI PESARO", "Comune di Pesaro"),
+    ("COMUNE DI REGIONE MARCHE", "Regione Marche"),
+    ("regione marche", "Regione Marche"),
+    ("COMUNE DI PROVINCIA DI PESARO E URBINO", "Provincia di Pesaro e Urbino"),
+    ("CITT\u00c0 METROPOLITANA DI ROMA CAPITALE", "Citt\u00e0 Metropolitana di Roma Capitale"),
     ("Città di Pesaro", "Comune di Pesaro"),
     ("  Pesaro   ", "Comune di Pesaro"),
     ("Comune di ", None),
     (None, None),
 ])
-def test_canonical_municipality_adds_single_prefix(raw, expected):
+def test_canonical_municipality_formats_issuing_authority(raw, expected):
     assert canonical_municipality(raw) == expected
 
 

@@ -8,7 +8,7 @@ from pydantic import BaseModel, Field
 from .taxonomy import DETAIL_FIELDS, FIELDS, DocType
 from .values import parse_date
 
-SCHEMA_VERSION = "2.0"
+SCHEMA_VERSION = "2.1"
 
 
 class FieldValue(BaseModel):
@@ -27,6 +27,7 @@ class LLMExtraction(BaseModel):
     number: FieldValue
     date: FieldValue
     subject: FieldValue
+    sottocategoria: FieldValue = Field(default_factory=FieldValue)
     ufficio_responsabile: FieldValue = Field(default_factory=FieldValue)
     firmatario: FieldValue = Field(default_factory=FieldValue)
     organo_emittente: FieldValue = Field(default_factory=FieldValue)
@@ -96,6 +97,7 @@ EXTRACTION_TOOL = {
             "doc_type": {"type": "string", "enum": [t.value for t in DocType]},
             "type_evidence": {"type": ["string", "null"], "description": "Verbatim excerpt supporting the type"},
             "type_confidence": {"type": "number", "minimum": 0, "maximum": 1},
+            "sottocategoria": _field_schema("OTHER only: short Italian label for the specific document category, e.g. Matrimonio."),
             "municipality": _field_schema("Municipality that issued the act, as written in the header"),
             "number": _field_schema("Number of the act (not the protocol or page number)"),
             "date": _field_schema("Date of the act (adoption/signature), as written; not the publication date"),
@@ -114,7 +116,7 @@ EXTRACTION_TOOL = {
             "subject": _field_schema("The 'Oggetto' of the act, verbatim"),
         },
         "required": [
-            "doc_type", "type_evidence", "type_confidence",
+            "doc_type", "type_evidence", "type_confidence", "sottocategoria",
             "ufficio_responsabile", "firmatario", "classifica", "organo_deliberante", "esito_votazione",
             "organo_emittente", "luoghi", "valida_dal", "valida_al", "prescrizioni",
             "responsabile_procedimento", "firmatari",

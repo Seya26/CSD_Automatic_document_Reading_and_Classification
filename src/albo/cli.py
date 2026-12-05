@@ -103,16 +103,8 @@ def cmd_process_file(args: argparse.Namespace) -> None:
     from .postgres_archive import archive
     from .preprocessing.store import preprocess_document
 
-    import hashlib
-    from .ingestion.p7m import extract_p7m, is_pdf
-    from .postgres_archive import original_archived
-
     path = Path(args.pdf)
     data = path.read_bytes()
-    pdf = data if is_pdf(data) else extract_p7m(data)
-    if not args.force and original_archived(hashlib.sha256(pdf).digest()):
-        print(f"{path.name}: originale già archiviato")
-        return
     db, settings = _db()
     doc_id, created = ingest_bytes(
         db, settings, data, municipality=args.municipality or "", original_name=path.name
@@ -155,7 +147,8 @@ def cmd_process_file(args: argparse.Namespace) -> None:
     for field in record_fields(record["doc_type"]):
         print(f"  {field}: {record.get(field, {}).get('value')}")
     print("4/4 Archiviazione del PDF in PostgreSQL...", flush=True)
-    archive(db, doc_id=doc_id)
+    if archive(db, doc_id=doc_id) is False:
+        raise RuntimeError("Scheda da verificare nell'archivio PostgreSQL")
 
 
 def main(argv: list[str] | None = None) -> None:

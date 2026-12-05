@@ -1,0 +1,80 @@
+{
+  "file_1.pdf": {
+    "municipality": "Comune di Pesaro",
+    "doc_type": "DETERMINATION",
+    "number": "3383",
+    "date": "2026-11-26"
+  },
+  "file_2.pdf": {
+    "municipality": "Comune di Pesaro",
+    "doc_type": "DETERMINATION",
+    "number": "3399",
+    "date": "2026-11-27"
+  },
+  "file_3.pdf": {
+    "municipality": "Comune di Pesaro",
+    "doc_type": "DELIBERATION",
+    "number": "80",
+    "date": "2026-11-24"
+  },
+  "file_4.pdf": {
+    "municipality": "Comune di Pesaro",
+    "doc_type": "DELIBERATION",
+    "number": "78",
+    "date": "2026-11-24"
+  },
+  "file_5.pdf": {
+    "municipality": "Comune di Pesaro",
+    "doc_type": "ORDINANCE",
+    "number": "2533",
+    "date": "2026-12-01"
+  },
+  "file_6.pdf": {
+    "municipality": "Comune di Pesaro",
+    "doc_type": "ORDINANCE",
+    "number": "2537",
+    "date": "2026-12-01"
+  },
+  "file_7.p7m": {
+    "municipality": "Comune di Pesaro",
+    "doc_type": "OTHER",
+    "number": null,
+    "date": "2026-12-04"
+  },
+  "file_8.pdf": {
+    "municipality": "Regione Marche",
+    "doc_type": "ORDINANCE",
+    "number": "03/2026/FO",
+    "date": "2026-12-03"
+  },
+  "file_9.pdf": {
+    "municipality": "Comune di Pesaro",
+    "doc_type": "DETERMINATION",
+    "number": "3474",
+    "date": "2026-12-01"
+  },
+  "file_10.p7m": {
+    "municipality": "Provincia di Pesaro e Urbino",
+    "doc_type": "ORDINANCE",
+    "number": "135/A/26",
+    "date": "2026-12-04"
+  },
+  "file_11.p7m": {
+    "municipality": "Comune di Pesaro",
+    "doc_type": "OTHER",
+    "number": null,
+    "date": "2026-12-04"
+  },
+  "file_12.pdf": {
+    "municipality": "Comune di Pesaro",
+    "doc_type": "DELIBERATION",
+    "number": "373",
+    "date": "2026-12-02"
+  },
+  "file_13.p7m": {
+    "municipality": "Comune di Pesaro",
+    "doc_type": "OTHER",
+    "number": null,
+    "date": "2026-12-04"
+  }
+}

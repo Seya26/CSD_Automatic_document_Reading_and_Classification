@@ -1,6 +1,7 @@
 """Run against an empty disposable archive by setting ALBO_TEST_POSTGRES=1."""
 import json
 import os
+from pathlib import Path
 
 import pytest
 
@@ -22,22 +23,72 @@ def test_log_last_file_json_command_prints_json(monkeypatch, capsys):
 
 
 @pytest.mark.skipif(os.getenv("ALBO_TEST_POSTGRES") != "1", reason="requires disposable PostgreSQL")
-def test_archive_twice(env, tmp_path):
+def test_archive_twice(env, tmp_path, monkeypatch):
     import psycopg
+    from albo.cli import main
+    from albo.ingestion.ingest import ingest_bytes
+    from test_p7m import wrap
 
     settings, db, ids = build(env, tmp_path)
+    target = db.get_document(ids["d1"])
+    envelope = wrap(Path(target["raw_path"]).read_bytes())
+    for _ in range(2):
+        assert ingest_bytes(
+            db, settings, envelope, municipality="", original_name="d1.pdf.p7m",
+        ) == (ids["d1"], False)
+    with monkeypatch.context() as patch:
+        patch.setattr("albo.llm.client.create_client", lambda settings: FakeClient(lambda user: {}))
+        with pytest.raises(SystemExit) as exc:
+            main(["process-file", target["raw_path"]])
+        assert exc.value.code == 1
+    with psycopg.connect() as conn:
+        assert conn.execute(
+            "SELECT da_revisionare, documento_id FROM archivio_comunale.file_originali WHERE sha256=%s",
+            (bytes.fromhex(target["sha256"]),),
+        ).fetchone() == (True, None)
     archive(db)
     with psycopg.connect() as conn:
-        assert conn.execute("SELECT count(*) FROM archivio_comunale.file_originali WHERE documento_id IS NULL").fetchone()[0] == 5
+        assert conn.execute("SELECT count(*) FROM archivio_comunale.file_originali WHERE documento_id IS NULL AND da_revisionare").fetchone()[0] == 5
     classify_all(db, settings, FakeClient(fake_model))
     archive(db)
     archive(db)
     with psycopg.connect() as conn:
         conn.execute("SET search_path TO archivio_comunale, pg_catalog")
-        for table, count in (("documenti", 4), ("file_originali", 5), ("delibere", 2),
-                             ("determinazioni", 1), ("ordinanze", 1)):
+        for table, count in (("documenti", 5), ("file_originali", 5), ("delibere", 2),
+                             ("determinazioni", 1), ("ordinanze", 1), ("altro", 1)):
             assert conn.execute(f"SELECT count(*) FROM {table}").fetchone()[0] == count
-        assert conn.execute("SELECT count(DISTINCT documento_id) FROM file_originali").fetchone()[0] == 4
+        signed, = conn.execute(
+            "SELECT b.contenuto, b.nome_originale "
+            "FROM buste_firmate b JOIN file_originali f ON f.id=b.file_pdf_id"
+        ).fetchall()
+        assert signed == (envelope, "d1.pdf.p7m")
+        assert conn.execute("SELECT count(*) FROM file_originali WHERE da_revisionare").fetchone()[0] == 0
+        assert conn.execute("SELECT count(DISTINCT documento_id) FROM file_originali").fetchone()[0] == 5
+        other_file, document_id, subject, issued, subcategory = conn.execute(
+            "SELECT f.id, d.id, d.oggetto, d.data_atto, a.sottocategoria FROM file_originali f "
+            "JOIN documenti d ON d.id=f.documento_id JOIN altro a ON a.documento_id=d.id "
+            "WHERE d.categoria='Altro'"
+        ).fetchone()
+        assert (subject, issued, subcategory) == (None, None, "Chiusura uffici")
+        other = json.loads(db.latest_prediction(ids["d4"])["record_json"])
+        # An older prediction can be exported without erasing the AI label.
+        label = other.pop("sottocategoria")
+        other["subject"]["value"] = "Chiusura uffici"
+        other["date"]["value"] = "illeggibile"
+        assert publish(conn, other_file, {"record_json": json.dumps(other)}) == "già archiviato"
+        other["subject"]["value"] = None
+        other["date"]["value"] = "10/03/2025"
+        assert publish(conn, other_file, {"record_json": json.dumps(other)}) == "già archiviato"
+        assert conn.execute(
+            "SELECT a.sottocategoria, d.oggetto, d.data_atto::text FROM altro a "
+            "JOIN documenti d ON d.id=a.documento_id WHERE d.id=%s", (document_id,)
+        ).fetchone() == ("Chiusura uffici", "Chiusura uffici", "2025-03-10")
+        # A document migrated from the previous schema has an empty subcategory.
+        conn.execute("UPDATE altro SET sottocategoria=NULL WHERE documento_id=%s", (document_id,))
+        other["sottocategoria"] = label
+        assert publish(conn, other_file, {"record_json": json.dumps(other)}) == "già archiviato"
+        assert conn.execute("SELECT sottocategoria FROM altro WHERE documento_id=%s",
+                            (document_id,)).fetchone() == ("Chiusura uffici",)
         pred = db.latest_prediction(ids["d1"])
         enriched = json.loads(pred["record_json"])
         for key, value in (("numero_documento", "390"), ("classifica", "6.5"),

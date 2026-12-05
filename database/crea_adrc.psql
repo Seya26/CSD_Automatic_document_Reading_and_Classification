@@ -6,7 +6,15 @@ SELECT to_regnamespace('archivio_comunale') IS NULL AS installare \gset
 \if :installare
     \ir schema.sql
 \else
-    \ir migra_numeri_delibere.sql
+    SELECT EXISTS (SELECT FROM information_schema.columns
+                   WHERE table_schema='archivio_comunale' AND table_name='documenti'
+                   AND column_name='numero_atto') AS migrare_numeri \gset
+    \if :migrare_numeri
+        \ir migra_numeri_delibere.sql
+    \endif
+    \ir migra_altro.sql
+    \ir migra_provenienza.sql
+    \ir migra_revisione.sql
 \endif
 
 DO $$
@@ -15,7 +23,7 @@ DECLARE
 BEGIN
     FOREACH tabella IN ARRAY ARRAY[
         'email', 'email_allegati', 'file_originali', 'documenti',
-        'ordinanze', 'determinazioni', 'delibere'
+        'ordinanze', 'determinazioni', 'delibere', 'altro'
     ] LOOP
         IF NOT EXISTS (
             SELECT FROM pg_catalog.pg_tables
@@ -27,4 +35,4 @@ BEGIN
     PERFORM 'archivio_comunale.acquisisci_file(bytea,text,text)'::regprocedure;
 END
 $$;
-\echo Database adrc pronto. Verificate le sette tabelle e la funzione acquisisci_file.
+\echo Database adrc pronto. Verificate le tabelle e la funzione acquisisci_file.

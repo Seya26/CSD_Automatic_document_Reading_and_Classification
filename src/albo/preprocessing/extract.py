@@ -65,3 +65,9 @@ def extract_pdf(path: Path | str, settings: Settings) -> Extraction:
     method = "mixed" if len(kinds) > 1 else (kinds.pop() if kinds else "text")
     extractor = "pymupdf" + ("+tesseract" if "ocr" in methods else "")
     return Extraction("\n\n".join(pages), method, len(pages), extractor, warnings)
+
+
+def first_page_native_text(path: Path | str) -> str:
+    """Keep the original PDF reading order, which can preserve stacked letterheads."""
+    with pymupdf.open(path) as doc:
+        return doc[0].get_text("text", sort=False) if len(doc) else ""

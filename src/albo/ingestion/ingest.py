@@ -21,12 +21,12 @@ def slugify(name: str) -> str:
 
 def ingest_bytes(db: Database, settings: Settings, data: bytes, *, municipality: str,
                  declared_type: str | None = None, published_at: str | None = None,
-                 source_url: str | None = None, original_name: str | None = None) -> tuple[str, bool]:
+                 original_name: str | None = None) -> tuple[str, bool]:
     """Store one PDF, or the PDF inside a signed .p7m. Returns (doc_id, created);
     created is False for a duplicate. The hash is computed on the PDF, so the same
     act published both as PDF and as P7M is stored once."""
-    unwrapped = not is_pdf(data)
-    if unwrapped:
+    envelope = None if is_pdf(data) else data
+    if envelope is not None:
         data = extract_p7m(data)  # ValueError if it is neither a PDF nor a P7M containing one
     sha = hashlib.sha256(data).hexdigest()
     doc_id = sha[:12]
@@ -36,7 +36,7 @@ def ingest_bytes(db: Database, settings: Settings, data: bytes, *, municipality:
     with db.conn() as conn:
         created = db.add_document(
             conn, doc_id=doc_id, sha256=sha, municipality=municipality, declared_type=declared_type,
-            published_at=published_at, source_url=source_url, raw_path=str(path),
+            published_at=published_at, raw_path=str(path),
             original_name=original_name if original_name != path.name else None,
         )
         if not created:
@@ -51,8 +51,14 @@ def ingest_bytes(db: Database, settings: Settings, data: bytes, *, municipality:
                 temporary.replace(path)
             finally:
                 temporary.unlink(missing_ok=True)
+        if envelope is not None:
+            conn.execute(
+                "INSERT INTO signed_envelopes(sha256, doc_id, original_name, content) VALUES (?,?,?,?)"
+                " ON CONFLICT(sha256) DO NOTHING",
+                (hashlib.sha256(envelope).hexdigest(), doc_id, original_name or f"{doc_id}.p7m", envelope),
+            )
     if created:
-        db.log(doc_id, "ingest", "ok", (source_url or "local") + (" (extracted from P7M)" if unwrapped else ""))
+        db.log(doc_id, "ingest", "ok", "PDF extracted from P7M" if envelope is not None else "PDF acquired")
     else:
         db.log(doc_id, "ingest", "cached", "PDF already acquired")
     return doc_id, created
@@ -61,7 +67,7 @@ def ingest_bytes(db: Database, settings: Settings, data: bytes, *, municipality:
 def ingest_local(db: Database, settings: Settings, folder: Path,
                  municipality: str | None = None) -> dict[str, int]:
     """Import PDFs already downloaded by hand. Optional metadata.csv with the columns
-    filename, declared_type, published_at, source_url."""
+    filename, declared_type, published_at."""
     meta: dict[str, dict] = {}
     meta_file = folder / "metadata.csv"
     if meta_file.exists():
@@ -76,7 +82,6 @@ def ingest_local(db: Database, settings: Settings, folder: Path,
                 db, settings, pdf.read_bytes(), municipality=municipality or "", original_name=pdf.name,
                 declared_type=row.get("declared_type") or None,
                 published_at=parse_date(published) or published,
-                source_url=row.get("source_url") or None,
             )
         except ValueError as exc:
             db.log(None, "ingest", "skipped", f"{pdf.name}: {exc}")
@@ -91,17 +96,11 @@ def run_ingest(db: Database, settings: Settings, slug: str, limit: int | None = 
     counts = {"added": 0, "duplicates": 0, "skipped": 0, "errors": 0}
     for remote in adapter.list_documents(limit):
         try:
-            known = db.one("SELECT raw_path, sha256 FROM documents WHERE source_url=?", (remote.url,))
-            if known:
-                stored = resolve_raw_pdf(known["raw_path"], settings.raw_dir)
-                if stored.is_file() and hashlib.sha256(stored.read_bytes()).hexdigest() == known["sha256"]:
-                    counts["duplicates"] += 1
-                    continue
             data = adapter.download(remote)
             filename = Path(unquote(urlsplit(remote.url).path)).name
             _, created = ingest_bytes(
-                db, settings, data, municipality=adapter.name, declared_type=remote.declared_type,
-                published_at=remote.published_at, source_url=remote.url,
+                db, settings, data, municipality="", declared_type=remote.declared_type,
+                published_at=remote.published_at,
                 original_name=filename if filename.lower().endswith((".pdf", ".p7m")) else None,
             )
             counts["added" if created else "duplicates"] += 1

@@ -4,7 +4,7 @@
 # For boards that need a JSON API or a form, add an adapter class in src/albo/ingestion/adapters.py.
 municipalities:
   - slug: comune-a
-    name: "Comune di A"            # must match the municipality written in the acts' header
+    name: "Comune di A"            # name of the publication portal
     adapter: generic_html
     list_url: "https://www.example.it/albo-pretorio?page={page}"
     first_page: 1

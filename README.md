@@ -58,7 +58,7 @@ psql -X -h localhost -U postgres -d postgres -f database/crea_adrc.psql
 Su Windows, se PowerShell non trova `psql`, usare il percorso di
 `bin\psql.exe` della propria installazione. Il ruolo deve poter creare database.
 Lo script crea il database `adrc`, applica `database/schema.sql` e verifica
-le sette tabelle di `archivio_comunale` e la funzione `acquisisci_file`.
+le tabelle di `archivio_comunale` e la funzione `acquisisci_file`.
 Si può rilanciare su un archivio già inizializzato per verificarlo conservando i dati.
 Le modifiche future a uno schema già installato richiederanno una migrazione.
 
@@ -66,10 +66,20 @@ Le modifiche future a uno schema già installato richiederanno una migrazione.
 
 La pipeline usa SQLite per testo, estrazioni e log. Il comando esplicito
 `archive-postgres` copia i PDF acquisiti in `adrc.archivio_comunale`
-e pubblica le schede delle tre categorie supportate che contengono i campi richiesti da PostgreSQL. I dati
-specifici non ancora estratti dal classificatore restano nulli.
-Il campo `documenti.ente` viene salvato con il prefisso `Comune di`, anche se
-l'estrazione restituisce soltanto il nome della città.
+e pubblica le schede di delibere, determinazioni, ordinanze e documenti di categoria `Altro`.
+Oggetto e data di emissione sono in `documenti.oggetto` e `documenti.data_atto`.
+Per la categoria `Altro`, l'AI propone una `altro.sottocategoria` in italiano, ad esempio `Matrimonio`.
+I tre valori possono essere nulli. Per aggiornare un archivio esistente eseguire `database/migra_altro.sql`.
+Le schede vengono riesaminate se cambia il testo, il modello o la versione del prompt.
+Il campo `documenti.ente` usa le diciture istituzionali, ad esempio `Comune di Pesaro`,
+`Regione Marche` e `Provincia di Pesaro e Urbino`.
+Per un archivio esistente eseguire `database/migra_provenienza.sql` e
+`database/migra_revisione.sql` oppure rilanciare `database/crea_adrc.psql`.
+La tabella `buste_firmate` collega ogni P7M al PDF interno.
+La colonna `file_originali.da_revisionare` indica se il PDF attende una scheda
+pubblicabile. La pipeline la azzera dopo una pubblicazione riuscita.
+Per recuperare le buste dei documenti precedenti, reimportare i P7M originali.
+Il PDF interno rimane la base della deduplicazione.
 
 Con Python 3.11 o successivo, su Windows dalla radice del repository:
 
@@ -132,8 +142,16 @@ docker compose run --rm pipeline logs --doc-id fe108ba88cb8 --limit 25
 La fase `classify` registra provider, modello e versione del prompt all'inizio della richiesta,
 poi categoria e latenza alla risposta. Lo stato `cached` indica il riuso di una predizione.
 Per ripetere la chiamata su un singolo PDF, aggiungere `--force` a `process-file`.
-La fase `archive` riporta l'ID del file e l'esito della scheda, inclusi campi mancanti e conflitti.
+La classificazione verifica le citazioni dei campi principali. Se il controllo fallisce,
+la proposta resta in SQLite per la revisione e PostgreSQL acquisisce il file.
+L'archivio mostra separatamente l'esito del PDF e della scheda. `process-file`
+restituisce il codice di uscita 1 se la scheda richiede revisione.
+
+Il riferimento per il campione ADRC ? in `tests/fixtures/adrc_attesi.json`.
+Le etichette riportano ente, tipo, numero e data dell'atto. Gli atti citati e
+le date di pubblicazione sono esclusi dal riferimento.
 
 Al primo avvio su un database precedente, la pipeline copia le predizioni esistenti nella tabella
 `extractions`, comprese quelle segnalate dal vecchio validatore. Le esportazioni e l'archivio usano
-l'ultima estrazione del documento. Le vecchie annotazioni rimangono nel database storico.
+l'ultima estrazione del documento. PostgreSQL richiede la versione corrente del prompt
+per pubblicare una scheda. Le vecchie annotazioni rimangono nel database storico.

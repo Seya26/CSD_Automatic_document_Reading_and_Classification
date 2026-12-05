@@ -21,6 +21,7 @@ TYPES = {
     "DELIBERATION": ("delibera", "delibere"),
     "DETERMINATION": ("determinazione", "determinazioni"),
     "ORDINANCE": ("ordinanza", "ordinanze"),
+    "OTHER": ("Altro", "altro"),
 }
 
 
@@ -29,6 +30,10 @@ def store_original(conn: Connection[TupleRow], doc: Row) -> tuple[int, bool]:
         "SELECT id, nome_originale FROM file_originali WHERE sha256=%s", (bytes.fromhex(doc["sha256"]),)
     ).fetchone()
     name = doc["original_name"]
+    if name and name.lower().endswith(".p7m"):
+        name = name[:-4]
+        if not name.lower().endswith(".pdf"):
+            name += ".pdf"
     fallback = f"{doc['doc_id']}.pdf"
     if existing:
         if name and existing[1] == fallback:
@@ -49,6 +54,54 @@ def store_original(conn: Connection[TupleRow], doc: Row) -> tuple[int, bool]:
     return acquired[0], acquired[1]
 
 
+def store_signed_envelopes(conn, db: Database, doc_id: str, file_id: int) -> int:
+    envelopes = db.q(
+        "SELECT original_name, content FROM signed_envelopes WHERE doc_id=?",
+        (doc_id,),
+    )
+    for envelope in envelopes:
+        conn.execute(
+            "INSERT INTO buste_firmate(file_pdf_id, nome_originale, contenuto) VALUES (%s,%s,%s)"
+            " ON CONFLICT(sha256) DO NOTHING",
+            (file_id, envelope["original_name"], envelope["content"]),
+        )
+    return len(envelopes)
+
+
+def _publish_other(conn, file_id, linked, ente, data_atto, oggetto, sottocategoria):
+    if linked is None:
+        document_id = conn.execute(
+            "INSERT INTO documenti(categoria, ente, data_atto, oggetto) "
+            "VALUES ('Altro', %s, %s, %s) RETURNING id", (ente, data_atto, oggetto)
+        ).fetchone()[0]
+        conn.execute("INSERT INTO altro(documento_id, sottocategoria) VALUES (%s, %s)",
+                     (document_id, sottocategoria))
+        conn.execute("UPDATE file_originali SET documento_id=%s WHERE id=%s", (document_id, file_id))
+        return f"scheda archiviata, documento {document_id}"
+
+    previous = conn.execute(
+        "SELECT d.ente, d.oggetto, to_char(d.data_atto,'YYYY-MM-DD'), a.sottocategoria "
+        "FROM documenti d JOIN altro a ON a.documento_id=d.id "
+        "WHERE d.id=%s AND d.categoria='Altro' FOR UPDATE OF a", (linked,)
+    ).fetchone()
+    if previous is None:
+        return "conflitto con la scheda archiviata"
+    old_ente, old_subject, old_date, old_subcategory = previous
+    comparable = ((norm_municipality(old_ente), norm_municipality(ente)),
+                  (old_subject, oggetto), (old_date, data_atto),
+                  (old_subcategory, sottocategoria))
+    if any(old and new and old != new for old, new in comparable):
+        return "conflitto con la scheda archiviata"
+
+    parent = (ente or old_ente, oggetto or old_subject, data_atto or old_date)
+    if parent != previous[:3]:
+        conn.execute("UPDATE documenti SET ente=%s, oggetto=%s, data_atto=%s WHERE id=%s",
+                     (*parent, linked))
+    if old_subcategory is None and sottocategoria:
+        conn.execute("UPDATE altro SET sottocategoria=%s WHERE documento_id=%s", (sottocategoria, linked))
+    return "già archiviato"
+
+
 def publish(conn, file_id, prediction, explicit_municipality=None):
     record = json.loads(prediction["record_json"])
     if record["doc_type"] not in TYPES:
@@ -59,7 +112,7 @@ def publish(conn, file_id, prediction, explicit_municipality=None):
     fields[0] = canonical_municipality(explicit_municipality or fields[0])
     fields[2] = parse_date(fields[2])
     missing = [key for key, value in zip(required, fields) if not value]
-    if missing:
+    if missing and category != "Altro":
         return "campi obbligatori mancanti o illeggibili: " + ", ".join(missing)
 
     # Serialize the candidate lookup and insertion across simultaneous exports.
@@ -67,6 +120,9 @@ def publish(conn, file_id, prediction, explicit_municipality=None):
     linked = conn.execute(
         "SELECT documento_id FROM file_originali WHERE id=%s FOR NO KEY UPDATE", (file_id,)
     ).fetchone()[0]
+    if category == "Altro":
+        subcategory = record.get("sottocategoria", {}).get("value")
+        return _publish_other(conn, file_id, linked, fields[0], fields[2], fields[3], subcategory)
     # The act number belongs to the category-specific detail table.
     number_column, detail_columns = {
         "ordinanza": ("numero_ordinanza", ("organo_emittente", "valida_dal", "valida_al", "prescrizioni",
@@ -123,8 +179,6 @@ def publish(conn, file_id, prediction, explicit_municipality=None):
                 or norm_municipality(previous[2]) != norm_municipality(fields[0])
                 or previous[3:6] != tuple(fields[1:])):
             return "conflitto con la scheda archiviata"
-        if previous[2] != fields[0]:
-            conn.execute("UPDATE documenti SET ente=%s WHERE id=%s", (fields[0], linked))
         if any(old is not None and new is not None and old != new
                for old, new in zip(previous[6:], details)):
             return "conflitto con la scheda archiviata"
@@ -133,6 +187,8 @@ def publish(conn, file_id, prediction, explicit_municipality=None):
                                     (linked,)).fetchall()
             if existing and not set(existing).issubset(children):
                 return "conflitto con la scheda archiviata"
+        if previous[2] != fields[0]:
+            conn.execute("UPDATE documenti SET ente=%s WHERE id=%s", (fields[0], linked))
         if any(old is None and new is not None for old, new in zip(previous[6:], details)):
             assignments = ", ".join(f"{key}=coalesce({key},%s)" for key in detail_columns)
             conn.execute(f"UPDATE {table} SET {assignments} WHERE documento_id=%s", (*details, linked))
@@ -193,20 +249,6 @@ def _connect(psycopg, dbname, user, host):
         )
 
 
-def original_archived(digest: bytes) -> bool:
-    try:
-        import psycopg
-    except ModuleNotFoundError as exc:
-        raise RuntimeError("Installa il driver PostgreSQL psycopg") from exc
-    try:
-        with _connect(psycopg, os.getenv("PGDATABASE", "adrc"), os.getenv("PGUSER", "postgres"),
-                      os.getenv("PGHOST", "localhost")) as conn:
-            return conn.execute("SELECT 1 FROM archivio_comunale.file_originali WHERE sha256=%s",
-                                (digest,)).fetchone() is not None
-    except psycopg.Error as exc:
-        raise RuntimeError(f"Archivio PostgreSQL: {exc}") from exc
-
-
 def last_file_json() -> dict[str, object]:
     try:
         import psycopg
@@ -232,6 +274,7 @@ def last_file_json() -> dict[str, object]:
             result: dict[str, object] = {
                 "file_originali": file_row,
                 "documenti": None,
+                "altro": None,
                 "ordinanze": None,
                 "determinazioni": None,
                 "delibere": None,
@@ -273,13 +316,15 @@ def last_file_json() -> dict[str, object]:
         raise RuntimeError(f"Archivio PostgreSQL: {exc}") from exc
 
 
-def archive(db: Database, check: bool = False, *, doc_id: str | None = None) -> None:
+def archive(db: Database, check: bool = False, *, doc_id: str | None = None) -> bool:
     try:
         import psycopg
     except ModuleNotFoundError as exc:
         if exc.name != "psycopg":
             raise
         raise RuntimeError('Installa il driver con python -m pip install -e ".[postgres]"') from exc
+
+    from .llm.prompts import PROMPT_VERSION
 
     dbname = os.getenv("PGDATABASE", "adrc")
     user = os.getenv("PGUSER", "postgres")
@@ -297,20 +342,29 @@ def archive(db: Database, check: bool = False, *, doc_id: str | None = None) -> 
             if missing:
                 raise ValueError("Tabelle mancanti: " + ", ".join(sorted(missing)))
             conn.execute("SELECT 'archivio_comunale.acquisisci_file(bytea,text,text)'::regprocedure")
+            if "buste_firmate" not in {row[0] for row in actual}:
+                raise ValueError("Applicare database/migra_provenienza.sql")
+            if conn.execute(
+                "SELECT 1 FROM information_schema.columns WHERE table_schema='archivio_comunale'"
+                " AND table_name='file_originali' AND column_name='da_revisionare'"
+            ).fetchone() is None:
+                raise ValueError("Applicare database/migra_revisione.sql")
             columns = conn.execute(
                 "SELECT table_name, column_name FROM information_schema.columns"
-                " WHERE table_schema='archivio_comunale' AND table_name IN ('documenti','delibere','determinazioni','ordinanze','ordinanze_luoghi','delibere_firmatari')"
+                " WHERE table_schema='archivio_comunale' AND table_name IN ('altro','documenti','delibere','determinazioni','ordinanze','ordinanze_luoghi','delibere_firmatari')"
             ).fetchall()
-            if not {("ordinanze_luoghi", "luogo_interessato"), ("delibere_firmatari", "nome"),
+            if not {("altro", "documento_id"), ("altro", "sottocategoria"),
+                    ("ordinanze_luoghi", "luogo_interessato"), ("delibere_firmatari", "nome"),
                     ("delibere_firmatari", "ruolo"), *(("ordinanze", key) for key in (
                         "numero_ordinanza", "organo_emittente", "valida_dal", "valida_al",
                         "prescrizioni", "firmatario", "responsabile_procedimento")), ("delibere", "numero_delibera"),
                     ("delibere", "classifica"), ("determinazioni", "numero_determinazione"),
                     ("determinazioni", "ufficio_responsabile"), ("determinazioni", "firmatario")}.issubset(columns):
-                raise ValueError("Schema non aggiornato alle migrazioni di delibere, determinazioni e ordinanze")
+                raise ValueError("Schema non aggiornato alle migrazioni delle tabelle di dettaglio")
             print(f"PostgreSQL: {dbname}.archivio_comunale")
             if check:
-                return
+                return True
+            all_published = True
             docs = db.list_documents() if doc_id is None else [db.get_document(doc_id)]
             for doc in docs:
                 if doc is None:
@@ -318,20 +372,34 @@ def archive(db: Database, check: bool = False, *, doc_id: str | None = None) -> 
                 active_doc = doc["doc_id"]
                 with conn.transaction():
                     file_id, present = store_original(conn, doc)
+                    envelope_count = store_signed_envelopes(conn, db, active_doc, file_id)
                     prediction = db.latest_prediction(doc["doc_id"])
-                    status = "originale presente" if present else "originale acquisito"
-                    review = bool(doc["needs_review"])
-                    if prediction and not review:
-                        outcome = publish(conn, file_id, prediction, doc["explicit_municipality"])
-                        status += ", " + outcome
-                        review = not (outcome.startswith("scheda archiviata") or outcome in
-                                      ("già archiviato", "categoria fuori archivio"))
+                    pdf_status = "PDF presente" if present else "PDF acquisito"
+                    if envelope_count:
+                        pdf_status += f", buste firmate conservate: {envelope_count}"
+                    if doc["needs_review"]:
+                        outcome = "estrazione da verificare"
+                    elif prediction is None:
+                        outcome = "estrazione assente"
+                    elif prediction["prompt_version"] != PROMPT_VERSION:
+                        outcome = "estrazione da aggiornare"
                     else:
-                        status += ", estrazione assente"
-                if review:
+                        outcome = publish(conn, file_id, prediction, doc["explicit_municipality"])
+                    published = outcome.startswith("scheda archiviata") or outcome == "già archiviato"
+                    conn.execute(
+                        "UPDATE file_originali SET da_revisionare=%s WHERE id=%s"
+                        " AND da_revisionare IS DISTINCT FROM %s",
+                        (not published, file_id, not published),
+                    )
+                if not published:
+                    all_published = False
                     db.run("UPDATE documents SET needs_review=1 WHERE doc_id=?", (active_doc,))
-                    status += ", supervisione tecnica richiesta"
-                db.log(active_doc, "archive", "warning" if review else "completed", f"file_id={file_id} {status}")
+                sheet_status = "Scheda pubblicata" if published else "Scheda da verificare"
+                status = f"{pdf_status} | {sheet_status} ({outcome})"
+                print(f"{active_doc}: {status}")
+                db.log(active_doc, "archive", "completed" if published else "warning",
+                       f"file_id={file_id} {status}")
+            return all_published
     except (psycopg.Error, OSError, ValueError) as exc:
         db.log(active_doc, "archive", "error", str(exc))
         raise RuntimeError(f"Archivio PostgreSQL: {exc}") from exc

@@ -67,7 +67,16 @@ def test_real_openssl_signature(tmp_path, pdf_bytes):
 def test_ingest_dedupes_pdf_and_p7m(env, pdf_bytes):
     settings, db = env
     a, created_a = ingest_bytes(db, settings, pdf_bytes, municipality="Comune di Camerino")
-    b, created_b = ingest_bytes(db, settings, wrap(pdf_bytes), municipality="Comune di Camerino")
+    first_envelope = wrap(pdf_bytes)
+    second_envelope = wrap(first_envelope)
+    for envelope in (first_envelope, second_envelope, first_envelope):
+        b, created_b = ingest_bytes(
+            db, settings, envelope, municipality="Comune di Camerino", original_name="atto.pdf.p7m",
+        )
+        assert (b, created_b) == (a, False)
+    assert {row["content"] for row in db.q("SELECT content FROM signed_envelopes WHERE doc_id=?", (a,))} == {
+        first_envelope, second_envelope,
+    }
     assert a == b and created_a and not created_b
     with pytest.raises(ValueError):
         ingest_bytes(db, settings, b"nope", municipality="Comune di Camerino")

@@ -23,7 +23,8 @@ DETERMINATION_FIELDS = ("ufficio_responsabile", "firmatario")
 
 ORDINANCE_FIELDS = ("organo_emittente", "luoghi", "valida_dal", "valida_al", "prescrizioni",
                     "firmatario", "responsabile_procedimento")
-DETAIL_FIELDS = set(DELIBERATION_FIELDS + DETERMINATION_FIELDS + ORDINANCE_FIELDS)
+OTHER_FIELDS = ("sottocategoria",)
+DETAIL_FIELDS = set(OTHER_FIELDS + DELIBERATION_FIELDS + DETERMINATION_FIELDS + ORDINANCE_FIELDS)
 
 
 def record_fields(doc_type: str) -> tuple[str, ...]:
@@ -34,6 +35,8 @@ def record_fields(doc_type: str) -> tuple[str, ...]:
         return (*common, *DETERMINATION_FIELDS)
     if doc_type == DocType.ORDINANCE:
         return (*common, *ORDINANCE_FIELDS)
+    if doc_type == DocType.OTHER:
+        return (*common, *OTHER_FIELDS)
     return common
 
 

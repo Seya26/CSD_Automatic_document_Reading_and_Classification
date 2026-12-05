@@ -29,32 +29,38 @@ DOCS = {
 }
 
 
-def fake_model(user: str) -> dict:
+def fake_model(user: str, *, misleading: bool = False) -> dict:
     if "N. 45 del 12/03/2025" in user:        # d1: all correct, high confidence
         return {"doc_type": "DELIBERATION", "type_evidence": "DELIBERAZIONE DELLA GIUNTA COMUNALE", "type_confidence": 0.98,
-                "municipality": field("Comune di Camerino", "COMUNE DI CAMERINO"),
+                "municipality": field("Comune di Camerino", r"COMUNE DI\nCAMERINO"),
                 "number": field("45", "N. 45 del 12/03/2025"), "date": field("12/03/2025", "N. 45 del 12/03/2025"),
                 "subject": field("Approvazione del piano triennale delle opere pubbliche 2025-2027.",
                                  "OGGETTO: Approvazione del piano triennale delle opere pubbliche 2025-2027.")}
-    if "N. 210 del 03/04/2025" in user:       # d2: uncertain number -> invalid
+    if "N. 210 del 03/04/2025" in user:       # d2: low confidence with a matching citation
         return {"doc_type": "DETERMINATION", "type_evidence": "DETERMINAZIONE DEL RESPONSABILE DEL SERVIZIO", "type_confidence": 0.96,
                 "municipality": field("Comune di Camerino", "COMUNE DI CAMERINO"),
                 "number": field("210", "N. 210 del 03/04/2025", 0.55), "date": field("03/04/2025", "N. 210 del 03/04/2025"),
                 "subject": field("Affidamento del servizio di manutenzione del verde pubblico.",
                                  "OGGETTO: Affidamento del servizio di manutenzione del verde pubblico.")}
-    if "N. 18 del 20/05/2025" in user:        # d3: invented evidence -> invalid
+    if "N. 18 del 20/05/2025" in user:        # d3: optional invented evidence
         return {"doc_type": "ORDINANCE", "type_evidence": "ORDINANZA SINDACALE", "type_confidence": 0.97,
                 "municipality": field("Comune di Matelica", "COMUNE DI MATELICA"),
                 "number": field("18", "N. 18 del 20/05/2025"), "date": field("20/05/2025", "N. 18 del 20/05/2025"),
-                "subject": field("Chiusura del parco comunale", "OGGETTO: Chiusura del parco comunale per manutenzione")}
+                "subject": (field("Chiusura del parco comunale", "OGGETTO: Chiusura del parco comunale per manutenzione")
+                            if misleading else field("Divieto di transito in via Roma per lavori di asfaltatura.",
+                                                      "OGGETTO: Divieto di transito in via Roma per lavori di asfaltatura."))}
     if "AVVISO PUBBLICO" in user:             # d4: OTHER, no fields
         none = field(None, None, 0.0)
         return {"doc_type": "OTHER", "type_evidence": "AVVISO PUBBLICO", "type_confidence": 0.95,
-                "municipality": none, "number": none, "date": none, "subject": none}
-    # d5: confidently wrong date (publication date instead of the act date), evidence exists in the text
+                "municipality": none, "number": none, "date": none, "subject": none,
+                "sottocategoria": field("Chiusura uffici", "chiusura degli uffici comunali")}
+    # d5: optionally propose the publication date despite a valid citation.
     return {"doc_type": "DELIBERATION", "type_evidence": "DELIBERAZIONE DEL CONSIGLIO COMUNALE", "type_confidence": 0.97,
             "municipality": field("Comune di Matelica", "COMUNE DI MATELICA"),
-            "number": field("7", "N. 7 del 10/01/2025"), "date": field("15/01/2025", "Il 15/01/2025 il bilancio"),
+            "number": field("7", "N. 7 del 10/01/2025"), "date": (
+                field("15/01/2025", "Il 15/01/2025 il bilancio") if misleading else
+                field("10/01/2025", "N. 7 del 10/01/2025")
+            ),
             "subject": field("Approvazione del bilancio di previsione 2025.", "OGGETTO: Approvazione del bilancio di previsione 2025.")}
 
 
@@ -69,7 +75,6 @@ def test_process_file_limits_work_to_selected_pdf(env, tmp_path, monkeypatch):
     ingest_local(db, settings, folder, CAMERINO)
     assert {doc["original_name"] for doc in db.list_documents()} == {"delibera.pdf", "altro.pdf"}
     db.run("UPDATE documents SET original_name=NULL")  # previously imported PDFs
-    monkeypatch.setattr("albo.postgres_archive.original_archived", lambda digest: False)
     archived = []
     monkeypatch.setattr("albo.llm.client.OllamaClient", lambda *args: FakeClient(fake_model))
     monkeypatch.setattr("albo.postgres_archive.archive", lambda db, *, doc_id: archived.append(doc_id))
@@ -107,8 +112,8 @@ def build(env, tmp_path):
         make_pdf(folder / f"{key}.pdf", text)
     for muni in (CAMERINO, MATELICA):
         folder = tmp_path / "in" / muni
-        rows = ["filename,declared_type,published_at,source_url"]
-        rows += [f"{k}.pdf,{d},2025-06-01," for k, (m, d, _) in DOCS.items() if m == muni]
+        rows = ["filename,declared_type,published_at"]
+        rows += [f"{k}.pdf,{d},2025-06-01" for k, (m, d, _) in DOCS.items() if m == muni]
         (folder / "metadata.csv").write_text("\n".join(rows), encoding="utf-8")
         ingest_local(db, settings, folder, muni)
     assert preprocess_all(db, settings)["new"] == 5
@@ -190,13 +195,35 @@ def test_new_text_requires_new_prediction(env, tmp_path):
     assert db.latest_prediction(doc_id)["text_version"] == current["version"] + 1
 
 
-def test_archived_reimport_stops_before_ingestion(env, tmp_path, monkeypatch):
+def test_reimport_reclassifies_when_prompt_changes(env, tmp_path, monkeypatch):
     from albo.cli import main
+    from albo.llm.prompts import PROMPT_VERSION
+
     _, db = env
+    monkeypatch.setenv("OLLAMA_MODEL", "fake-model")
     path = make_pdf(tmp_path / "duplicate.pdf", DOCS["d1"][2])
-    monkeypatch.setattr("albo.postgres_archive.original_archived", lambda digest: True)
-    main(["process-file", str(path), "--municipality", "Pesaro"])
-    assert db.list_documents() == []
+    monkeypatch.setattr("albo.llm.client.create_client", lambda settings: FakeClient(fake_model))
+    archived = []
+    monkeypatch.setattr("albo.postgres_archive.archive", lambda db, *, doc_id: archived.append(doc_id))
+    main(["process-file", str(path)])
+    doc_id = archived[0]
+    db.run("UPDATE extractions SET prompt_version='old'")
+    main(["process-file", str(path)])
+    main(["process-file", str(path)])
+    assert archived == [doc_id] * 3
+    assert db.latest_prediction(doc_id)["prompt_version"] == PROMPT_VERSION
+    assert len(db.q("SELECT id FROM extractions")) == 2
+
+
+def test_rejects_invented_subject_and_publication_date(env, tmp_path):
+    settings, db, ids = build(env, tmp_path)
+    assert classify_all(db, settings, FakeClient(lambda user: fake_model(user, misleading=True))) == {
+        "extracted": 3, "error": 2,
+    }
+    assert {record["doc_id"] for record in db.final_records()} == {ids[key] for key in ("d1", "d2", "d4")}
+    for key in ("d3", "d5"):
+        assert db.get_document(ids[key])["needs_review"]
+        assert db.latest_prediction(ids[key]) is not None
 
 
 def test_partial_ocr_and_explicit_municipality(env, tmp_path, monkeypatch):
@@ -229,7 +256,6 @@ def test_failed_classification_archives_original_and_requests_review(env, tmp_pa
     def incomplete(user):
         return {**fake_model(user), "date": field(None)}
     archived = []
-    monkeypatch.setattr("albo.postgres_archive.original_archived", lambda digest: False)
     monkeypatch.setattr("albo.llm.client.create_client", lambda settings: FakeClient(incomplete))
     monkeypatch.setattr("albo.postgres_archive.archive", lambda db, doc_id: archived.append(doc_id))
     with pytest.raises(SystemExit) as exc:
@@ -239,3 +265,61 @@ def test_failed_classification_archives_original_and_requests_review(env, tmp_pa
     assert archived == [doc["doc_id"]]
     assert doc["needs_review"] == 1
     assert db.final_records() == []
+
+
+def test_remote_portal_is_not_the_issuer(env, tmp_path, monkeypatch):
+    from albo.ingestion.base import RemoteDoc
+    from albo.ingestion.ingest import run_ingest
+
+    settings, db = env
+    data = make_pdf(tmp_path / "atto.pdf", DOCS["d1"][2]).read_bytes()
+    remote = RemoteDoc("https://example.test/atto.pdf")
+
+    class Portal:
+        name = "Comune di Pesaro"
+
+        def list_documents(self, limit):
+            return [remote]
+
+        def download(self, document):
+            return data
+
+    monkeypatch.setattr("albo.ingestion.ingest.build_adapter", lambda *args: Portal())
+    assert run_ingest(db, settings, "pesaro")["added"] == 1
+    assert preprocess_all(db, settings)["new"] == 1
+    assert classify_all(db, settings, FakeClient(fake_model))["extracted"] == 1
+    doc, = db.list_documents()
+    assert doc["explicit_municipality"] is None
+    assert doc["municipality"] == CAMERINO
+
+
+def test_issuer_citation_only_in_subject_requires_review(env, tmp_path):
+    from albo.ingestion.ingest import ingest_bytes
+
+    settings, db = env
+    text = DOCS["d1"][2].replace("COMUNE DI CAMERINO", "PROVINCIA DI PESARO E URBINO")
+    text = text.replace("OGGETTO: ", "OGGETTO: Comune di Camerino. ")
+    path = make_pdf(tmp_path / "provincia.pdf", text)
+    doc_id, _ = ingest_bytes(db, settings, path.read_bytes(), municipality="")
+    preprocess_all(db, settings)
+    assert classify_all(db, settings, FakeClient(fake_model))["error"] == 1
+    assert db.one("SELECT 1 FROM processing_log WHERE doc_id=? AND message LIKE ?",
+                  (doc_id, "%citazione presente soltanto nell%oggetto%"))
+
+
+def test_native_letterhead_can_corroborate_issuer_citation(env, tmp_path, monkeypatch):
+    from albo.ingestion.ingest import ingest_bytes
+
+    settings, db = env
+    native = DOCS["d1"][2].replace("COMUNE DI CAMERINO", "REGIONE\nMARCHE")
+    sorted_text = native.replace("REGIONE\nMARCHE", "REGIONE\nSETTORE GENIO CIVILE MARCHE NORD MARCHE")
+    path = make_pdf(tmp_path / "regione.pdf", sorted_text)
+    doc_id, _ = ingest_bytes(db, settings, path.read_bytes(), municipality="")
+    preprocess_all(db, settings)
+    monkeypatch.setattr("albo.llm.classify.first_page_native_text", lambda path: native)
+
+    def model(user):
+        return {**fake_model(user), "municipality": field("Regione Marche", "REGIONE MARCHE")}
+
+    assert classify_all(db, settings, FakeClient(model)) == {"extracted": 1, "error": 0}
+    assert db.get_document(doc_id)["municipality"] == "Regione Marche"
