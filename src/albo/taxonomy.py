@@ -36,7 +36,7 @@ def record_fields(doc_type: str) -> tuple[str, ...]:
     if doc_type == DocType.ORDINANCE:
         return (*common, *ORDINANCE_FIELDS)
     if doc_type == DocType.OTHER:
-        return (*common, *OTHER_FIELDS)
+        return ("municipality", "date", "subject", *OTHER_FIELDS)
     return common
 
 

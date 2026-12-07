@@ -8,7 +8,8 @@ import sys
 from pathlib import Path
 
 from .config import get_settings
-from .db import Database, format_log_document
+from .db import Database
+from .pipeline_log import format_event, pipeline_run
 
 
 def _db() -> tuple[Database, "object"]:
@@ -72,14 +73,22 @@ def cmd_export_final(args: argparse.Namespace) -> None:
 
 def cmd_logs(args: argparse.Namespace) -> None:
     db, _ = _db()
-    if args.limit < 1:
+    if args.limit is not None and args.limit < 1:
         raise ValueError("--limit deve essere positivo")
     where, params = ("WHERE l.doc_id=?", (args.doc_id,)) if args.doc_id else ("", ())
+    if args.last_run:
+        last = db.one("SELECT l.run_id FROM processing_log l " + where + " ORDER BY l.id DESC LIMIT 1", params)
+        if not last or not last["run_id"]:
+            print("Ultima esecuzione non identificabile. Usa logs senza --last-run per gli eventi storici.")
+            return
+        where += (" AND " if where else " WHERE ") + "l.run_id=?"
+        params = (*params, last["run_id"])
     rows = db.q("SELECT l.*, d.original_name, d.raw_path FROM processing_log l "
-                f"LEFT JOIN documents d ON d.doc_id=l.doc_id {where} ORDER BY l.id DESC LIMIT ?", (*params, args.limit))
+                f"LEFT JOIN documents d ON d.doc_id=l.doc_id {where} ORDER BY l.id DESC LIMIT ?", (*params, args.limit if args.limit is not None else (-1 if args.last_run else 50)))
     for row in reversed(rows):
-        identity = format_log_document(row["doc_id"], row["original_name"], row["raw_path"])
-        print(f"{row['created_at']} {identity} stage={row['stage']} status={row['status']} {row['message']}")
+        details = json.loads(row["details_json"]) if row["details_json"] else None
+        print(format_event(row["created_at"], row["doc_id"], row["original_name"], row["stage"],
+                           row["status"], row["message"], details))
 
 
 def cmd_archive(args: argparse.Namespace) -> None:
@@ -106,7 +115,7 @@ def cmd_process_file(args: argparse.Namespace) -> None:
     path = Path(args.pdf)
     data = path.read_bytes()
     db, settings = _db()
-    doc_id, created = ingest_bytes(
+    doc_id, _ = ingest_bytes(
         db, settings, data, municipality=args.municipality or "", original_name=path.name
     )
     override = (args.municipality or "").strip()
@@ -114,7 +123,6 @@ def cmd_process_file(args: argparse.Namespace) -> None:
     if changed_override:
         db.run("UPDATE documents SET municipality=?, explicit_municipality=? WHERE doc_id=?",
                (override, override, doc_id))
-    print(f"1/4 {path.name} ({doc_id}): " + ("acquisito" if created else "già presente"))
 
     def raise_stage_error(stage: str) -> None:
         entry = db.one("SELECT message FROM processing_log WHERE doc_id=? AND stage=? AND status='error'"
@@ -125,28 +133,19 @@ def cmd_process_file(args: argparse.Namespace) -> None:
     if preprocess_document(db, settings, doc_id) == "error":
         raise_stage_error("preprocess")
     current = db.current_text(doc_id)
-    print(f"2/4 {current['extraction_method']}: {current['n_pages']} pagine, {current['n_chars']} caratteri")
     prediction = db.latest_prediction(doc_id)
     if (not args.force and not changed_override and not db.get_document(doc_id)["needs_review"] and prediction and prediction["text_version"] == current["version"]
             and prediction["model"] == settings.classification_model and prediction["prompt_version"] == PROMPT_VERSION):
-        db.log(doc_id, "classify", "cached", f"model={prediction['model']} prediction={prediction['id']}")
-        print("3/4 Classificazione già disponibile")
+        db.log(doc_id, "classify", "cached", f"Riutilizzata proposta {prediction['id']} ({prediction['model']}) | Categoria: "
+               f"{json.loads(prediction['record_json'])['doc_type']}")
     else:
         try:
             client = create_client(settings)
         except (RuntimeError, ValueError) as exc:
             db.log(doc_id, "classify", "error", str(exc))
             raise_stage_error("classify")
-        print(f"3/4 Classificazione con {client.model}...", flush=True)
         if classify_document(db, settings, client, doc_id) == "error":
             raise_stage_error("classify")
-        prediction = db.latest_prediction(doc_id)
-    record = json.loads(prediction["record_json"])
-    print(f"Proposta AI: {record['doc_type']}")
-    from .taxonomy import record_fields
-    for field in record_fields(record["doc_type"]):
-        print(f"  {field}: {record.get(field, {}).get('value')}")
-    print("4/4 Archiviazione del PDF in PostgreSQL...", flush=True)
     if archive(db, doc_id=doc_id) is False:
         raise RuntimeError("Scheda da verificare nell'archivio PostgreSQL")
 
@@ -199,13 +198,15 @@ def main(argv: list[str] | None = None) -> None:
 
     p = sub.add_parser("logs", help="show recent pipeline events in chronological order")
     p.add_argument("--doc-id")
-    p.add_argument("--limit", type=int, default=50)
+    p.add_argument("--last-run", action="store_true", help="show events of the latest execution")
+    p.add_argument("--limit", type=int, help="numero massimo di eventi")
     p.set_defaults(func=cmd_logs)
 
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
     args = parser.parse_args(argv)
     try:
-        args.func(args)
+        with pipeline_run():
+            args.func(args)
     except (RuntimeError, KeyError, OSError, ValueError) as exc:
         message = exc.args[0] if isinstance(exc, KeyError) and exc.args else exc
         print(f"error: {message}", file=sys.stderr)

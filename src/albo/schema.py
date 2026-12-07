@@ -24,7 +24,7 @@ class LLMExtraction(BaseModel):
     type_evidence: str | None = None
     type_confidence: float = Field(ge=0.0, le=1.0)
     municipality: FieldValue
-    number: FieldValue
+    number: FieldValue = Field(default_factory=FieldValue)
     date: FieldValue
     subject: FieldValue
     sottocategoria: FieldValue = Field(default_factory=FieldValue)
@@ -44,10 +44,15 @@ class LLMExtraction(BaseModel):
 
 def canonicalize(extraction: LLMExtraction) -> LLMExtraction:
     """Clean values in place: trimmed strings, ISO dates when parsable."""
+    if extraction.doc_type == DocType.OTHER:
+        extraction.number = FieldValue()
     for name in (*FIELDS, *sorted(DETAIL_FIELDS)):
         field = getattr(extraction, name)
         if field.value is not None:
-            if name in ("luoghi", "firmatari"):
+            if name == "prescrizioni":
+                paragraphs = re.split(r"\n\s*\n", field.value.strip())
+                field.value = "\n\n".join(" ".join(part.split()) for part in paragraphs if part.strip()) or None
+            elif name in ("luoghi", "firmatari"):
                 field.value = "\n".join(line.strip() for line in field.value.splitlines() if line.strip()) or None
             else:
                 field.value = re.sub(r"\s+", " ", field.value).strip() or None
@@ -99,7 +104,7 @@ EXTRACTION_TOOL = {
             "type_confidence": {"type": "number", "minimum": 0, "maximum": 1},
             "sottocategoria": _field_schema("OTHER only: short Italian label for the specific document category, e.g. Matrimonio."),
             "municipality": _field_schema("Municipality that issued the act, as written in the header"),
-            "number": _field_schema("Number of the act (not the protocol or page number)"),
+            "number": _field_schema("Number of the deliberation, determination or ordinance. Omit for OTHER."),
             "date": _field_schema("Date of the act (adoption/signature), as written; not the publication date"),
             "ufficio_responsabile": _field_schema("Determinations only: issuing office/service in the header."),
             "firmatario": _field_schema("Determinations and ordinances: actual signatory name in the signature block, not the certificate provider or a cited person."),
@@ -110,7 +115,7 @@ EXTRACTION_TOOL = {
             "luoghi": _field_schema("Ordinances: one complete operative location per line, including street segments."),
             "valida_dal": _field_schema("Ordinances: explicit first operative date, ISO YYYY-MM-DD."),
             "valida_al": _field_schema("Ordinances: explicit last operative date, ISO YYYY-MM-DD."),
-            "prescrizioni": _field_schema("Ordinances: operative measures including their locations, times and exceptions."),
+            "prescrizioni": _field_schema("Ordinances: verbatim operative passages, in order, including locations, times and exceptions. Separate distinct passages with a blank line."),
             "responsabile_procedimento": _field_schema("Ordinances: person explicitly named as responsabile del procedimento."),
             "firmatari": _field_schema("Deliberations: one actual signer per line, in the format name | role. Omit the separator if role is absent."),
             "subject": _field_schema("The 'Oggetto' of the act, verbatim"),
@@ -120,7 +125,7 @@ EXTRACTION_TOOL = {
             "ufficio_responsabile", "firmatario", "classifica", "organo_deliberante", "esito_votazione",
             "organo_emittente", "luoghi", "valida_dal", "valida_al", "prescrizioni",
             "responsabile_procedimento", "firmatari",
-            "municipality", "number", "date", "subject",
+            "municipality", "date", "subject",
         ],
     },
 }

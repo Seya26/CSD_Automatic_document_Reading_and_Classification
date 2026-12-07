@@ -58,9 +58,9 @@ def ingest_bytes(db: Database, settings: Settings, data: bytes, *, municipality:
                 (hashlib.sha256(envelope).hexdigest(), doc_id, original_name or f"{doc_id}.p7m", envelope),
             )
     if created:
-        db.log(doc_id, "ingest", "ok", "PDF extracted from P7M" if envelope is not None else "PDF acquired")
+        db.log(doc_id, "ingest", "ok", "PDF estratto dalla busta P7M" if envelope is not None else "PDF acquisito")
     else:
-        db.log(doc_id, "ingest", "cached", "PDF already acquired")
+        db.log(doc_id, "ingest", "cached", "PDF già acquisito")
     return doc_id, created
 
 

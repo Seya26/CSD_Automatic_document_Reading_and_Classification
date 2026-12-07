@@ -1,6 +1,8 @@
 """End to end on synthetic documents: ingest -> preprocess -> classify (fake LLM)."""
 import json
 
+import pytest
+
 from albo.ingestion import ingest_local
 from albo.llm import classify_all
 from albo.preprocessing import preprocess_all
@@ -323,3 +325,141 @@ def test_native_letterhead_can_corroborate_issuer_citation(env, tmp_path, monkey
 
     assert classify_all(db, settings, FakeClient(model)) == {"extracted": 1, "error": 0}
     assert db.get_document(doc_id)["municipality"] == "Regione Marche"
+
+@pytest.mark.parametrize("kind", ["ordinary", "ordinance", "uncertain", "still_uncertain", "missing", "wrong_quote",
+                                  "vote_inside", "vote_absent"])
+def test_progressive_extraction(env, tmp_path, monkeypatch, kind):
+    import pymupdf
+    from albo.ingestion.ingest import ingest_bytes
+    from albo.preprocessing import store
+    from albo.pipeline_log import pipeline_run
+
+    settings, db = env
+    path = tmp_path / "progressivo.pdf"
+    header = DOCS["d3" if kind == "ordinance" else "d1"][2]
+    pages = [header, "LUOGO: ponte sul fiume", "FIRMA FINALE"]
+    vote = "Proposta approvata con 7 voti favorevoli e 2 contrari"
+    if kind == "vote_inside":
+        pages[1] += "\n" + vote
+    elif kind not in ("vote_absent", "ordinance"):
+        pages[0] += "\n" + vote
+    if kind in ("vote_inside", "vote_absent"):
+        pages[-1] += "\nImmediata eseguibilita approvata con voti unanimi"
+    with pymupdf.open() as pdf:
+        for content in pages:
+            pdf.new_page().insert_textbox(pymupdf.Rect(30, 30, 540, 800), content)
+        pdf.save(path)
+    extracted = []
+    real_extract_page = store.extract_page
+
+    def track_page(page, config):
+        extracted.append(page.number)
+        return real_extract_page(page, config)
+
+    monkeypatch.setattr(store, "extract_page", track_page)
+    monkeypatch.setattr("albo.preprocessing.extract.ocr_page", lambda page, lang: "")
+    doc_id, _ = ingest_bytes(db, settings, path.read_bytes(), municipality="")
+    assert preprocess_all(db, settings)["new"] == 1
+    assert extracted == [0, 2]
+    requests = []
+
+    def respond(message):
+        requests.append(message)
+        proposal = fake_model(message)
+        if vote in message:
+            proposal["esito_votazione"] = field(vote, vote)
+        if kind == "still_uncertain" or (kind == "uncertain" and len(requests) == 1):
+            proposal["doc_type"] = "UNCERTAIN"
+        if kind == "wrong_quote" and len(requests) == 1:
+            proposal["date"] = field("12/03/2025", "FIRMA FINALE")
+        if kind == "missing" and len(requests) == 1:
+            proposal["number"] = field(None)
+        if kind == "ordinance" and "ponte sul fiume" in message:
+            proposal["luoghi"] = field("ponte sul fiume", "LUOGO: ponte sul fiume")
+        return proposal
+
+    with pipeline_run():
+        status = classify_all(db, settings, FakeClient(respond))
+    assert status["error"] == int(kind == "still_uncertain")
+    assert "FIRMA FINALE" in requests[0] and "ponte sul fiume" not in requests[0]
+    if kind == "ordinary":
+        assert len(requests) == 1 and extracted == [0, 2]
+    else:
+        assert len(requests) == 2 and "ponte sul fiume" in requests[1]
+        assert extracted == [0, 2, 1]
+    if kind in ("vote_inside", "vote_absent"):
+        assert db.one("SELECT 1 FROM processing_log WHERE doc_id=? AND status='expanded' AND message LIKE ?",
+                      (doc_id, "%voto sulla proposta principale%"))
+        expected_vote = vote if kind == "vote_inside" else None
+        assert db.final_records()[0]["esito_votazione"]["value"] == expected_vote
+    if kind == "ordinance":
+        assert db.final_records()[0]["luoghi"]["value"] == "ponte sul fiume"
+    assert bool(db.get_document(doc_id)["needs_review"]) == (kind == "still_uncertain")
+
+    if kind == "wrong_quote":
+        from contextlib import redirect_stdout
+        from io import StringIO
+        from albo.cli import main
+
+        events = db.q("SELECT run_id, details_json FROM processing_log WHERE status='proposal' ORDER BY id")
+        assert events[0]["run_id"] == events[1]["run_id"] and events[0]["run_id"]
+        first, second = [json.loads(row["details_json"]) for row in events]
+        assert first["attempt"] == 1 and second["attempt"] == 2
+        date = first["fields"]["date"]
+        assert (date["proposed"], date["value"], date["quote"]) == ("12/03/2025", "2025-03-12", "FIRMA FINALE")
+        assert "nessuna data riconosciuta" in date["check"]
+        assert second["fields"]["date"]["check"] == "Controllo superato"
+        output = StringIO()
+        with redirect_stdout(output):
+            main(["logs", "--doc-id", doc_id, "--last-run"])
+        history = output.getvalue()
+        assert history.index("FIRMA FINALE") < history.index("Passaggio al testo completo") < history.index("Tentativo 2")
+        assert "1/4 Acquisizione" not in history
+
+
+def test_ordinance_expands_only_for_missing_fields_or_failed_checks(env):
+    from albo.llm.classify import _assess
+    from albo.schema import LLMExtraction, canonicalize
+
+    settings, _ = env
+    doc = {"explicit_municipality": None}
+    text = DOCS["d3"][2] + "\nIl cantiere rimane chiuso.\nAltre disposizioni.\nSono esclusi i mezzi di soccorso."
+    raw = fake_model(text)
+    for key, value in {
+        "organo_emittente": "IL SINDACO", "luoghi": "via Roma", "valida_dal": "20/05/2025",
+        "valida_al": "21/05/2025", "firmatario": "Mario Rossi", "responsabile_procedimento": "Anna Verdi",
+        "prescrizioni": "Il cantiere rimane chiuso.\n\nSono esclusi i mezzi di soccorso.",
+    }.items():
+        raw[key] = field(value, value)
+    extraction = canonicalize(LLMExtraction.model_validate(raw))
+    assert _assess(extraction, text, doc, settings, True) == (None, [])
+    extraction.responsabile_procedimento.value = None
+    reason, issues = _assess(extraction, text, doc, settings, True)
+    assert reason == "Campi da cercare nelle pagine interne: responsabile_procedimento"
+    assert issues == []
+    assert _assess(extraction, text, doc, settings, False) == (None, [])
+
+    # A genuine short evidence quote cannot validate a paraphrased field value.
+    extraction.prescrizioni.value = "Il cantiere resta chiuso."
+    extraction.prescrizioni.evidence = "Il cantiere rimane chiuso."
+    reason, issues = _assess(extraction, text, doc, settings, True)
+    assert "responsabile_procedimento" in reason and "prescrizioni" in reason
+    assert issues == ["prescrizioni: passaggio 1 non trovato testualmente nell'ordine indicato"]
+    assert _assess(extraction, text, doc, settings, False)[1] == issues
+
+
+@pytest.mark.parametrize("spurious_number", [False, True])
+def test_other_does_not_need_or_report_a_number(spurious_number):
+    from albo.llm.client import LLMResult
+    from albo.pipeline_log import proposal_details
+    from albo.schema import LLMExtraction, canonicalize
+
+    raw = fake_model(DOCS["d4"][2])
+    if spurious_number:
+        raw["number"] = field("233", "circolare 233")
+    else:
+        raw.pop("number")
+    extraction = canonicalize(LLMExtraction.model_validate(raw))
+    assert extraction.number.value is None and extraction.number.evidence is None
+    details = proposal_details(1, LLMResult(raw), extraction, [], None)
+    assert "number" not in details["fields"]

@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path, PureWindowsPath
 from typing import Any, Iterator
 
+from .pipeline_log import current_run, format_event
 from .schema import OutputRecord, SCHEMA_VERSION
 
 SCHEMA = """
@@ -31,6 +32,14 @@ CREATE TABLE IF NOT EXISTS signed_envelopes (
     content BLOB NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_signed_envelopes_doc ON signed_envelopes(doc_id);
+CREATE TABLE IF NOT EXISTS page_texts (
+    doc_id TEXT NOT NULL REFERENCES documents(doc_id),
+    settings_key TEXT NOT NULL,
+    page_index INTEGER NOT NULL,
+    text TEXT NOT NULL,
+    method TEXT NOT NULL,
+    PRIMARY KEY (doc_id, settings_key, page_index)
+);
 CREATE TABLE IF NOT EXISTS text_versions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     doc_id TEXT NOT NULL REFERENCES documents(doc_id),
@@ -40,6 +49,7 @@ CREATE TABLE IF NOT EXISTS text_versions (
     normalizer_version TEXT NOT NULL,
     pseudonymised INTEGER NOT NULL,
     n_pages INTEGER NOT NULL,
+    scope TEXT NOT NULL DEFAULT 'legacy',
     n_chars INTEGER NOT NULL,
     text_sha256 TEXT NOT NULL,
     text TEXT NOT NULL,
@@ -79,14 +89,6 @@ def dumps(obj: Any) -> str:
     return json.dumps(obj, ensure_ascii=False)
 
 
-def format_log_document(doc_id: str | None, original_name: str | None, raw_path: str | None) -> str:
-    identity = f"doc={doc_id or '-'}"
-    if raw_path:
-        stored_name = PureWindowsPath(raw_path).name
-        identity += f" original_name={dumps(original_name) if original_name else '-'} stored_name={dumps(stored_name)}"
-    return identity
-
-
 class Database:
     def __init__(self, path: Path | str):
         self.path = Path(path)
@@ -103,7 +105,14 @@ class Database:
             if not any(row["name"] == "original_name" for row in c.execute("PRAGMA table_info(documents)")):
                 c.execute("ALTER TABLE documents ADD COLUMN original_name TEXT")
 
+            log_columns = {r["name"] for r in c.execute("PRAGMA table_info(processing_log)")}
+            for column in ("run_id", "details_json"):
+                if column not in log_columns:
+                    c.execute(f"ALTER TABLE processing_log ADD COLUMN {column} TEXT")
+
             columns = {r["name"] for r in c.execute("PRAGMA table_info(documents)")}
+            if "scope" not in {r["name"] for r in c.execute("PRAGMA table_info(text_versions)")}:
+                c.execute("ALTER TABLE text_versions ADD COLUMN scope TEXT NOT NULL DEFAULT 'legacy'")
             if "explicit_municipality" not in columns:
                 c.execute("ALTER TABLE documents ADD COLUMN explicit_municipality TEXT")
                 for row in c.execute("SELECT doc_id, raw_path, municipality FROM documents WHERE municipality != ''"):
@@ -188,10 +197,10 @@ class Database:
             c.execute("UPDATE text_versions SET is_current = 0 WHERE doc_id = ?", (doc_id,))
             c.execute(
                 "INSERT INTO text_versions (doc_id, version, extractor, extraction_method, normalizer_version,"
-                " pseudonymised, n_pages, n_chars, text_sha256, text, is_current, created_at)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?,1,?)",
+                " pseudonymised, n_pages, n_chars, text_sha256, text, scope, is_current, created_at)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,1,?)",
                 (doc_id, version, kw["extractor"], kw["extraction_method"], kw["normalizer_version"],
-                 int(kw["pseudonymised"]), kw["n_pages"], kw["n_chars"], kw["text_sha256"], kw["text"], now()),
+                 int(kw["pseudonymised"]), kw["n_pages"], kw["n_chars"], kw["text_sha256"], kw["text"], kw.get("scope", "full"), now()),
             )
         return version
 
@@ -204,20 +213,21 @@ class Database:
         )
 
     # ---- log -------------------------------------------------------
-    def log(self, doc_id: str | None, stage: str, status: str, message: str = "") -> None:
+    def log(self, doc_id: str | None, stage: str, status: str, message: str = "", *, details: dict | None = None) -> None:
+        timestamp = now()
         level = {"error": logging.ERROR, "warning": logging.WARNING}.get(status, logging.INFO)
         with self.conn() as conn:
             conn.execute(
-                "INSERT INTO processing_log (doc_id, stage, status, message, created_at) VALUES (?,?,?,?,?)",
-                (doc_id, stage, status, message, now()),
+                "INSERT INTO processing_log (doc_id, stage, status, message, created_at, run_id, details_json) VALUES (?,?,?,?,?,?,?)",
+                (doc_id, stage, status, message, timestamp, current_run.get(), dumps(details) if details else None),
             )
             if stage in ("preprocess", "classify") and status == "error":
                 conn.execute("UPDATE documents SET needs_review=1 WHERE doc_id=?", (doc_id,))
             elif stage == "classify" and status == "extracted":
                 conn.execute("UPDATE documents SET needs_review=0 WHERE doc_id=?", (doc_id,))
-            names = conn.execute("SELECT original_name, raw_path FROM documents WHERE doc_id=?", (doc_id,)).fetchone()
-        identity = format_log_document(doc_id, *(names or (None, None)))
-        logging.getLogger("albo").log(level, "%s stage=%s status=%s %s", identity, stage, status, message)
+            doc = conn.execute("SELECT original_name FROM documents WHERE doc_id=?", (doc_id,)).fetchone()
+        logging.getLogger("albo").log(level, "%s", format_event(timestamp, doc_id, doc[0] if doc else None,
+                                                               stage, status, message, details))
 
     # ---- predictions -----------------------------------------------
     def add_prediction(self, *, doc_id: str, text_version: int, model: str, prompt_version: str,

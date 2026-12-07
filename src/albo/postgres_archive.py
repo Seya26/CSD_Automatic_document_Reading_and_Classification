@@ -396,7 +396,6 @@ def archive(db: Database, check: bool = False, *, doc_id: str | None = None) -> 
                     db.run("UPDATE documents SET needs_review=1 WHERE doc_id=?", (active_doc,))
                 sheet_status = "Scheda pubblicata" if published else "Scheda da verificare"
                 status = f"{pdf_status} | {sheet_status} ({outcome})"
-                print(f"{active_doc}: {status}")
                 db.log(active_doc, "archive", "completed" if published else "warning",
                        f"file_id={file_id} {status}")
             return all_published

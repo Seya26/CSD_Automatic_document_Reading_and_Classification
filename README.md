@@ -106,6 +106,19 @@ di pagine e caratteri, la categoria proposta, i campi e l'esito in PostgreSQL.
 Se `--municipality` non viene fornito, il comune viene estratto dal PDF e
 registrato dopo la classificazione. È possibile specificarlo come override.
 
+Per i PDF con almeno tre pagine il primo passaggio usa la prima e l'ultima.
+La pipeline legge le pagine intermedie quando mancano campi specifici di un'ordinanza o manca l'esito del voto principale di una delibera, quando la categoria
+resta incerta o quando i campi obbligatori o le citazioni richiedono altro contesto.
+Il log elenca i campi dell'ordinanza mancanti nel primo tentativo. Le prescrizioni
+devono corrispondere ai passaggi del testo in ordine, salvo gli spazi e gli a capo.
+Una parafrasi richiede una seconda lettura o, sul testo completo, la revisione.
+Per le delibere, se anche nel testo integrale manca il voto sulla proposta principale,
+`esito_votazione` resta nullo. La sola votazione sull'immediata eseguibilità non lo valorizza.
+Se le pagine esterne sono vuote, passa direttamente al testo integrale.
+SQLite conserva il testo delle pagine elaborate per riutilizzarlo anche con OCR.
+Il log `expanded` riporta il motivo del passaggio al documento completo.
+Il secondo passaggio invia il testo integrale, soggetto alla finestra di contesto del modello.
+
 Per archiviare i PDF di una cartella locale su Windows:
 
 ```powershell
@@ -138,6 +151,18 @@ Per leggere gli ultimi eventi di un documento:
 ```powershell
 docker compose run --rm pipeline logs --doc-id fe108ba88cb8 --limit 25
 ```
+
+Per rileggere tutti gli eventi dell'ultima esecuzione su Windows:
+
+```powershell
+.\.venv\Scripts\python.exe -m albo logs --last-run
+```
+
+Per ciascun tentativo il log mostra pagine, caratteri inviati, categoria proposta,
+valore e citazione restituiti dal modello, eventuale normalizzazione ed esito
+dei controlli eseguiti. Le proposte scartate si possono consultare nello stesso
+modo di quelle accettate. Per le esecuzioni precedenti a questa versione
+usare `logs --doc-id`: i dettagli disponibili sono quelli registrati all'epoca.
 
 La fase `classify` registra provider, modello e versione del prompt all'inizio della richiesta,
 poi categoria e latenza alla risposta. Lo stato `cached` indica il riuso di una predizione.
