@@ -78,6 +78,28 @@ CREATE TABLE IF NOT EXISTS extractions (
 );
 CREATE INDEX IF NOT EXISTS idx_extractions_doc ON extractions(doc_id, id);
 CREATE INDEX IF NOT EXISTS idx_text_current ON text_versions(doc_id, is_current);
+CREATE TABLE IF NOT EXISTS ground_truth (
+    doc_id              TEXT PRIMARY KEY REFERENCES documents(doc_id),
+    file_code           TEXT NOT NULL,
+    filename            TEXT NOT NULL,
+    doc_type            TEXT NOT NULL CHECK (doc_type IN ('DELIBERATION','DETERMINATION','ORDINANCE','OTHER')),
+    source_municipality TEXT,
+    split               TEXT CHECK (split IN ('dev','test')),
+    notes               TEXT,
+    labelled_at         TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS eval_results (
+    run_id         TEXT NOT NULL,
+    started_at     TEXT NOT NULL,
+    provider       TEXT,
+    model          TEXT,
+    prompt_version TEXT,
+    doc_id         TEXT NOT NULL REFERENCES ground_truth(doc_id),
+    extraction_id  INTEGER REFERENCES extractions(id),   -- NULL = nessuna risposta salvata
+    gold           TEXT NOT NULL,
+    predicted      TEXT NOT NULL,                        -- categoria, 'UNCERTAIN' o 'NO_RESPONSE'
+    PRIMARY KEY (run_id, doc_id)
+);
 """
 
 
@@ -171,13 +193,6 @@ class Database:
     def get_document(self, doc_id: str) -> sqlite3.Row | None:
         return self.one("SELECT * FROM documents WHERE doc_id = ?", (doc_id,))
 
-    def update_inferred_municipality(self, doc_id: str, municipality: str | None) -> None:
-        with self.conn() as c:
-            c.execute(
-                "UPDATE documents SET municipality=? WHERE doc_id=? AND explicit_municipality IS NULL",
-                (municipality or "", doc_id),
-            )
-
     def list_documents(self, municipality: str | None = None) -> list[sqlite3.Row]:
         if municipality:
             return self.q("SELECT * FROM documents WHERE municipality = ? ORDER BY doc_id", (municipality,))
@@ -221,9 +236,10 @@ class Database:
                 "INSERT INTO processing_log (doc_id, stage, status, message, created_at, run_id, details_json) VALUES (?,?,?,?,?,?,?)",
                 (doc_id, stage, status, message, timestamp, current_run.get(), dumps(details) if details else None),
             )
-            if stage in ("preprocess", "classify") and status == "error":
+            # An UNCERTAIN category is saved but stays to be checked by an operator.
+            if (stage in ("preprocess", "classify") and status == "error") or (stage, status) == ("classify", "uncertain"):
                 conn.execute("UPDATE documents SET needs_review=1 WHERE doc_id=?", (doc_id,))
-            elif stage == "classify" and status == "extracted":
+            elif stage == "classify" and status == "classified":
                 conn.execute("UPDATE documents SET needs_review=0 WHERE doc_id=?", (doc_id,))
             doc = conn.execute("SELECT original_name FROM documents WHERE doc_id=?", (doc_id,)).fetchone()
         logging.getLogger("albo").log(level, "%s", format_event(timestamp, doc_id, doc[0] if doc else None,
@@ -255,6 +271,8 @@ class Database:
         return records
 
     def documents_to_classify(self, model: str, prompt_version: str, force: bool = False) -> list[sqlite3.Row]:
+        """Documents without a saved prediction for their current text, model and prompt.
+        An UNCERTAIN prediction counts as saved: it is repeated only with force."""
         if force:
             return self.q(
                 "SELECT d.* FROM documents d JOIN text_versions t ON t.doc_id = d.doc_id AND t.is_current = 1"
@@ -262,7 +280,7 @@ class Database:
             )
         return self.q(
             "SELECT d.* FROM documents d JOIN text_versions t ON t.doc_id = d.doc_id AND t.is_current = 1"
-            " WHERE d.needs_review=1 OR NOT EXISTS (SELECT 1 FROM extractions p WHERE p.doc_id = d.doc_id"
+            " WHERE NOT EXISTS (SELECT 1 FROM extractions p WHERE p.doc_id = d.doc_id"
             " AND p.text_version = t.version AND p.model = ? AND p.prompt_version = ?) ORDER BY d.doc_id",
             (model, prompt_version),
         )

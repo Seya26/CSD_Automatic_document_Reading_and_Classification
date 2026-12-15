@@ -1,6 +1,10 @@
 .env
 data/*
 !data/.gitkeep
+# Evaluation results: report and metrics only. predictions.csv quotes the documents
+# and may contain personal data, so it stays local.
+!data/eval/
+data/eval/**/predictions.csv
 __pycache__/
 *.egg-info/
 .pytest_cache/

@@ -54,6 +54,3 @@ class FakeClient:
 def tesseract_available() -> bool:
     return shutil.which("tesseract") is not None
 
-
-def field(value, evidence=None, confidence=0.95):
-    return {"value": value, "evidence": evidence, "confidence": confidence}

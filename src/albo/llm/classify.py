@@ -1,29 +1,22 @@
-"""Classification and extraction with the LLM (Gantt task 33)."""
+"""Classification of the document type with the LLM (Gantt task 33)."""
 from __future__ import annotations
 
 import re
+import sqlite3
 from datetime import datetime, timezone
 
 from pydantic import ValidationError
 
-from ..config import Settings, resolve_raw_pdf
+from ..config import Settings
 from ..db import Database
 from ..pipeline_log import proposal_details
-from ..preprocessing.extract import first_page_native_text
-from ..preprocessing.normalize import normalize_text
 from ..preprocessing.store import preprocess_document
-from ..schema import FieldValue, EXTRACTION_TOOL, LLMExtraction, OutputRecord, Provenance, canonicalize
-from ..taxonomy import CORE_TYPES, FIELDS, ORDINANCE_FIELDS, DocType
-from ..values import all_dates, canonical_municipality, parse_date
+from ..schema import EXTRACTION_TOOL, LLMExtraction, OutputRecord, Provenance
+from ..taxonomy import DocType
 from .client import LLMClient
 from .prompts import PROMPT_VERSION, build_system_prompt, build_user_message, load_fewshot, smart_truncate
 
-
-_SUBJECT = re.compile(
-    r"(?ims)^[ \t]*oggetto\s*:.*?(?=\n\s*\n|\n[ \t]*(?:il |la )?(?:dirigente|sindaco|"
-    r"responsabile|premesso|visto|considerato|determina|ordina|delibera)\b|\Z)"
-)
-_NUMBER_SEPARATOR = re.compile(r"\s*([/\-])\s*")
+QUOTE_FOUND, QUOTE_NOT_FOUND, QUOTE_MISSING = "trovata", "non trovata", "assente"
 
 
 def _quote_text(value: str) -> str:
@@ -35,100 +28,28 @@ def _evidence_quote(value: str | None) -> str:
     return _quote_text(re.sub(r"\\[nrt]", " ", value or ""))
 
 
-def evidence_issues(extraction: LLMExtraction, text: str, *, manual_issuer: bool = False,
-                    native_issuer_header: str = "") -> list[str]:
-    """Check that the primary fields are supported by the text sent to the model."""
-    normalized = _quote_text(text)
-    outside_subject = _quote_text(_SUBJECT.sub("\n\n", text))
-    issues = []
-    for key in FIELDS:
-        if key == "municipality" and manual_issuer:
-            continue
-        field = getattr(extraction, key)
-        if not field.value:
-            continue
-        quote = _evidence_quote(field.evidence)
-        if key == "municipality" and quote and quote not in normalized and quote in native_issuer_header:
-            continue
-        if not quote:
-            issues.append(f"{key}: il modello non ha fornito una citazione")
-        elif quote not in normalized:
-            issues.append(f"{key}: citazione non trovata nel testo esaminato")
-        elif key == "municipality" and quote not in outside_subject:
-            issues.append(f"{key}: citazione presente soltanto nell'oggetto")
-        elif key == "number":
-            number = _NUMBER_SEPARATOR.sub(r"\1", _quote_text(field.value))
-            quoted = _NUMBER_SEPARATOR.sub(r"\1", quote)
-            if not re.search(rf"(?<![\w/]){re.escape(number)}(?![\w/])", quoted):
-                issues.append(f"{key}: numero non presente nella citazione")
-        elif key == "date":
-            found = all_dates(quote)
-            if field.value not in found:
-                detail = "date riconosciute: " + ", ".join(found) if found else "nessuna data riconosciuta"
-                issues.append(f"{key}: data non presente nella citazione ({detail})")
-
-    if extraction.doc_type == DocType.ORDINANCE and extraction.prescrizioni.value:
-        # Distinct operative passages may be separated by a blank line. Every
-        # passage must occur literally, in order, ignoring only PDF whitespace.
-        source = " ".join(text.split())
-        offset = 0
-        for index, passage in enumerate(extraction.prescrizioni.value.split("\n\n"), start=1):
-            passage = " ".join(passage.split())
-            position = source.find(passage, offset)
-            if position < 0:
-                issues.append(f"prescrizioni: passaggio {index} non trovato testualmente nell'ordine indicato")
-                break
-            offset = position + len(passage)
-
-    # A number followed by "del <date>" in the heading ties that date to the act.
-    number_quote = _evidence_quote(extraction.number.evidence)
-    if extraction.date.value and number_quote and number_quote in normalized:
-        marked_date = re.search(r"\bdel\s+(?=\d)(.*)", number_quote)
-        if marked_date and (dates := all_dates(marked_date[1])) and extraction.date.value != dates[0]:
-            issues.append("date: diversa dalla data indicata accanto al numero dell'atto")
-    return issues
+def quote_check(evidence: str | None, text: str) -> str:
+    """Whether the type quote occurs in the text sent to the model (case and spacing ignored)."""
+    quote = _evidence_quote(evidence)
+    if not quote:
+        return QUOTE_MISSING
+    return QUOTE_FOUND if quote in _quote_text(text) else QUOTE_NOT_FOUND
 
 
-def document_evidence_issues(extraction, text, doc, settings) -> list[str]:
-    manual_issuer = bool(doc["explicit_municipality"])
-    native_issuer_header = ""
-    quote = _evidence_quote(extraction.municipality.evidence)
-    if not manual_issuer and extraction.municipality.value and quote and quote not in _quote_text(text):
-        try:
-            native_text = normalize_text(first_page_native_text(resolve_raw_pdf(doc["raw_path"], settings.raw_dir)))
-            # The first page may interleave adjacent columns in the model's reading order.
-            # Only the native text before the subject can corroborate an issuer citation.
-            native_issuer_header = _quote_text(re.split(r"(?im)^oggetto\s*:", native_text, maxsplit=1)[0])
-        except (OSError, RuntimeError, ValueError):
-            pass
-    return evidence_issues(
-        extraction, text, manual_issuer=manual_issuer, native_issuer_header=native_issuer_header,
-    )
+def sent_text(text_row: sqlite3.Row | dict, max_chars: int) -> str:
+    """The text the model receives for a stored text version."""
+    if text_row["scope"] == "edges":
+        return smart_truncate(text_row["text"], max_chars)
+    return text_row["text"]
 
 
-def _assess(extraction, text, doc, settings, preview):
-    """Return the decision reason and the evidence checks, if performed."""
-    if extraction.doc_type == DocType.UNCERTAIN:
-        return "Categoria incerta: supervisione tecnica richiesta", None
-    if preview and extraction.doc_type == DocType.DELIBERATION and not extraction.esito_votazione.value:
-        return "Delibera: cercare il voto sulla proposta principale nelle pagine interne", None
-    missing = [key for key in FIELDS if not getattr(extraction, key).value]
-    if extraction.doc_type in CORE_TYPES and (missing or not parse_date(extraction.date.value)):
-        return "Supervisione tecnica richiesta: campi mancanti o illeggibili: " + ", ".join(missing or ["date"]), None
-    issues = document_evidence_issues(extraction, text, doc, settings)
-    reasons = []
-    if preview and extraction.doc_type == DocType.ORDINANCE:
-        absent = [key for key in ORDINANCE_FIELDS if not getattr(extraction, key).value]
-        if absent:
-            reasons.append("Campi da cercare nelle pagine interne: " + ", ".join(absent))
-    if issues:
-        reasons.append("Citazioni da verificare: " + "; ".join(issues))
-    return " | ".join(reasons) or None, issues
+def pages_read(text_row: sqlite3.Row | dict) -> str:
+    return f"1 e {text_row['n_pages']}" if text_row["scope"] == "edges" else f"tutte ({text_row['n_pages']})"
 
 
 def classify_document(db: Database, settings: Settings, client: LLMClient, doc_id: str,
                       system_prompt: str | None = None) -> str:
-    """Returns 'extracted' or 'error'."""
+    """Returns 'classified', 'uncertain' (saved, to be checked by an operator) or 'error'."""
     doc = db.get_document(doc_id)
     current = db.current_text(doc_id)
     if doc is None or current is None:
@@ -143,42 +64,40 @@ def classify_document(db: Database, settings: Settings, client: LLMClient, doc_i
     while True:
         attempt += 1
         preview = current["scope"] == "edges"
-        text = current["text"]
+        text = sent_text(current, settings.llm_max_chars)
         prompt = system_prompt
         if preview:
-            text = smart_truncate(text, settings.llm_max_chars)
             prompt += ("\nOnly the first and last pages are provided. If the category cannot be determined,"
                        " return UNCERTAIN to request the remaining pages.")
-        pages = f"1 e {current['n_pages']}" if preview else f"tutte ({current['n_pages']})"
+        pages = pages_read(current)
         db.log(doc_id, "classify", "started",
                f"Pagine: {pages} | Caratteri inviati: {len(text)}/{len(current['text'])} | "
                f"{settings.llm_provider} / {client.model} | Prompt {PROMPT_VERSION} | Testo v{current['version']}",
                details={"attempt": attempt})
         try:
             result = client.extract(prompt, build_user_message(text), EXTRACTION_TOOL)
-            extraction = canonicalize(LLMExtraction.model_validate(result.data))
-        except ValidationError as exc:
-            fields = ", ".join(".".join(map(str, err["loc"])) for err in exc.errors(include_input=False))
-            reason = f"Malformed model response: {fields}"
-            if not preview:
-                db.log(doc_id, "classify", "error", reason, details={"attempt": attempt})
-                return "error"
         except Exception as exc:
             db.log(doc_id, "classify", "error", f"{type(exc).__name__}: {exc}", details={"attempt": attempt})
             return "error"
-        else:
-            if doc["explicit_municipality"]:
-                extraction.municipality = FieldValue(value=canonical_municipality(doc["explicit_municipality"]))
-            else:
-                extraction.municipality.value = canonical_municipality(extraction.municipality.value)
-            reason, issues = _assess(extraction, text, doc, settings, preview)
-            db.log(doc_id, "classify", "proposal", f"Risposta ricevuta in {result.latency_ms} ms",
-                   details=proposal_details(attempt, result, extraction, issues, doc["explicit_municipality"]))
-            if not reason or (not preview and issues):
-                break
+        try:
+            extraction = LLMExtraction.model_validate(result.data)
+        except ValidationError as exc:
+            fields = ", ".join(".".join(map(str, err["loc"])) or "risposta" for err in exc.errors(include_input=False))
+            reason = f"Malformed model response: {fields}"
+            # Latency and tokens are kept so that the evaluation can sum every attempt.
+            details = {"attempt": attempt, "latency_ms": result.latency_ms, "usage": result.usage}
             if not preview:
-                db.log(doc_id, "classify", "error", reason, details={"attempt": attempt})
+                db.log(doc_id, "classify", "error", reason, details=details)
                 return "error"
+            db.log(doc_id, "classify", "warning", reason, details=details)
+        else:
+            extraction.type_evidence = (extraction.type_evidence or "").strip() or None
+            check = quote_check(extraction.type_evidence, text)
+            db.log(doc_id, "classify", "proposal", f"Risposta ricevuta in {result.latency_ms} ms",
+                   details=proposal_details(attempt, result, extraction, check, pages))
+            if not (preview and extraction.doc_type == DocType.UNCERTAIN):
+                break
+            reason = "Categoria incerta sulla prima e ultima pagina"
 
         db.log(doc_id, "classify", "expanded", reason, details={"attempt": attempt})
         if preprocess_document(db, settings, doc_id, full=True) == "error":
@@ -197,13 +116,13 @@ def classify_document(db: Database, settings: Settings, client: LLMClient, doc_i
         record=record.model_dump(mode="json"),
         usage=result.usage, latency_ms=result.latency_ms,
     )
-    if issues:
-        db.log(doc_id, "classify", "error", reason, details={"attempt": attempt})
-        return "error"
-    db.update_inferred_municipality(doc_id, extraction.municipality.value)
-    db.log(doc_id, "classify", "extracted", f"Categoria confermata: {record.doc_type.value}",
+    if record.doc_type == DocType.UNCERTAIN:
+        db.log(doc_id, "classify", "uncertain", "Categoria incerta: da verificare da parte dell'operatore",
+               details={"attempt": attempt})
+        return "uncertain"
+    db.log(doc_id, "classify", "classified", f"Categoria proposta: {record.doc_type.value}",
            details={"attempt": attempt})
-    return "extracted"
+    return "classified"
 
 
 def classify_all(db: Database, settings: Settings, client: LLMClient, *, force: bool = False,
@@ -212,7 +131,7 @@ def classify_all(db: Database, settings: Settings, client: LLMClient, *, force: 
     if limit:
         docs = docs[:limit]
     system_prompt = build_system_prompt(load_fewshot(settings.fewshot_file))
-    results = {"extracted": 0, "error": 0}
+    results = {"classified": 0, "uncertain": 0, "error": 0}
     for doc in docs:
         results[classify_document(db, settings, client, doc["doc_id"], system_prompt)] += 1
     return results

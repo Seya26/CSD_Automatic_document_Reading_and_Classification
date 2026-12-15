@@ -1,0 +1,99 @@
+{
+  "run": {
+    "run_id": "77a29b4310cd4e34af5e6a454b6681f9",
+    "started_at": "2026-12-15T16:59:43+00:00",
+    "provider": "ollama",
+    "model": "qwen3:4b",
+    "prompt_version": "cls-v1",
+    "split": null,
+    "gold_file": "Ground_truth_documenti_comunali.csv",
+    "folder": "data\\eval_pdf",
+    "force": false
+  },
+  "pipeline": {
+    "n": 20,
+    "correct": 20,
+    "accuracy": 1.0,
+    "decided": 20,
+    "coverage": 1.0,
+    "accuracy_on_decided": 1.0,
+    "uncertain": 0,
+    "uncertain_rate": 0.0,
+    "no_response": 0,
+    "no_response_rate": 0.0,
+    "per_class": {
+      "DELIBERATION": {
+        "precision": 1.0,
+        "recall": 1.0,
+        "f1": 1.0,
+        "support": 5,
+        "predicted": 5
+      },
+      "DETERMINATION": {
+        "precision": 1.0,
+        "recall": 1.0,
+        "f1": 1.0,
+        "support": 5,
+        "predicted": 5
+      },
+      "ORDINANCE": {
+        "precision": 1.0,
+        "recall": 1.0,
+        "f1": 1.0,
+        "support": 5,
+        "predicted": 5
+      },
+      "OTHER": {
+        "precision": 1.0,
+        "recall": 1.0,
+        "f1": 1.0,
+        "support": 5,
+        "predicted": 5
+      }
+    },
+    "macro_f1": 1.0,
+    "confusion": {
+      "DELIBERATION": {
+        "DELIBERATION": 5,
+        "DETERMINATION": 0,
+        "ORDINANCE": 0,
+        "OTHER": 0,
+        "UNCERTAIN": 0,
+        "NO_RESPONSE": 0
+      },
+      "DETERMINATION": {
+        "DELIBERATION": 0,
+        "DETERMINATION": 5,
+        "ORDINANCE": 0,
+        "OTHER": 0,
+        "UNCERTAIN": 0,
+        "NO_RESPONSE": 0
+      },
+      "ORDINANCE": {
+        "DELIBERATION": 0,
+        "DETERMINATION": 0,
+        "ORDINANCE": 5,
+        "OTHER": 0,
+        "UNCERTAIN": 0,
+        "NO_RESPONSE": 0
+      },
+      "OTHER": {
+        "DELIBERATION": 0,
+        "DETERMINATION": 0,
+        "ORDINANCE": 0,
+        "OTHER": 5,
+        "UNCERTAIN": 0,
+        "NO_RESPONSE": 0
+      }
+    }
+  },
+  "runtime": {
+    "latency_ms_mean": 1341.6,
+    "latency_ms_median": 1011.0,
+    "expanded_to_full_text": 0,
+    "reused_predictions": 20,
+    "input_tokens": 27485,
+    "output_tokens": 1574
+  },
+  "problems": []
+}

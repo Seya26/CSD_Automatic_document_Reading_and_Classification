@@ -134,7 +134,9 @@ def cmd_process_file(args: argparse.Namespace) -> None:
         raise_stage_error("preprocess")
     current = db.current_text(doc_id)
     prediction = db.latest_prediction(doc_id)
-    if (not args.force and not changed_override and not db.get_document(doc_id)["needs_review"] and prediction and prediction["text_version"] == current["version"]
+    # A saved prediction (UNCERTAIN included) for the same text, model and prompt is reused;
+    # the municipality is document metadata only, so changing it does not require a new classification.
+    if (not args.force and prediction and prediction["text_version"] == current["version"]
             and prediction["model"] == settings.classification_model and prediction["prompt_version"] == PROMPT_VERSION):
         db.log(doc_id, "classify", "cached", f"Riutilizzata proposta {prediction['id']} ({prediction['model']}) | Categoria: "
                f"{json.loads(prediction['record_json'])['doc_type']}")
@@ -147,7 +149,19 @@ def cmd_process_file(args: argparse.Namespace) -> None:
         if classify_document(db, settings, client, doc_id) == "error":
             raise_stage_error("classify")
     if archive(db, doc_id=doc_id) is False:
+        category = json.loads(db.latest_prediction(doc_id)["record_json"])["doc_type"]
+        if category == "UNCERTAIN":
+            raise RuntimeError("Categoria incerta: PDF archiviato, da verificare da parte dell'operatore")
         raise RuntimeError("Scheda da verificare nell'archivio PostgreSQL")
+
+
+def cmd_evaluate(args: argparse.Namespace) -> None:
+    from .evaluation import run_evaluation
+    from .llm.client import create_client
+
+    db, settings = _db()
+    run_evaluation(db, settings, Path(args.dir), Path(args.gold), split=args.split,
+                   out=Path(args.out) if args.out else None, force=args.force, client=create_client(settings))
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -158,9 +172,9 @@ def main(argv: list[str] | None = None) -> None:
     p = sub.add_parser("process-file", help="process and archive one local PDF")
     p.add_argument("--force", action="store_true", help="repeat classification even for a cached PDF")
     p.add_argument("pdf", type=Path)
-    p.add_argument("--municipality", help="optional override; otherwise extracted automatically from the PDF")
+    p.add_argument("--municipality", help="optional issuing authority, stored as document metadata")
     p.set_defaults(func=cmd_process_file)
-    p = sub.add_parser("archive-postgres", help="archive originals and extracted records in PostgreSQL")
+    p = sub.add_parser("archive-postgres", help="archive originals and their category in PostgreSQL")
     p.add_argument("--check", action="store_true", help="check the connection and schema only")
     p.set_defaults(func=cmd_archive)
 
@@ -180,14 +194,14 @@ def main(argv: list[str] | None = None) -> None:
 
     p = sub.add_parser("ingest-local", help="import PDFs already downloaded by hand")
     p.add_argument("--dir", required=True)
-    p.add_argument("--municipality", help="optional override; otherwise extracted automatically from each PDF")
+    p.add_argument("--municipality", help="optional issuing authority, stored as document metadata")
     p.set_defaults(func=cmd_ingest_local)
 
     p = sub.add_parser("preprocess", help="extract, normalise and store the text")
     p.add_argument("--force", action="store_true", help="reprocess documents that already have text")
     p.set_defaults(func=cmd_preprocess)
 
-    p = sub.add_parser("classify", help="classify and extract fields with the LLM")
+    p = sub.add_parser("classify", help="classify the document type with the LLM")
     p.add_argument("--force", action="store_true", help="also documents already predicted with this model/prompt")
     p.add_argument("--limit", type=int)
     p.set_defaults(func=cmd_classify)
@@ -195,6 +209,14 @@ def main(argv: list[str] | None = None) -> None:
     p = sub.add_parser("export-final", help="final JSON records as JSON Lines")
     p.add_argument("--out", default="data/final_records.jsonl")
     p.set_defaults(func=cmd_export_final)
+
+    p = sub.add_parser("evaluate", help="compare the classification with a labelled CSV")
+    p.add_argument("--dir", required=True, help="folder with the PDF/P7M files named after file_code")
+    p.add_argument("--gold", required=True, help="ground truth CSV (file_code, doc_type, ...)")
+    p.add_argument("--split", choices=("dev", "test"), help="evaluate only the rows of this split")
+    p.add_argument("--out", help="output folder (default data/eval/<date-time>_<model>)")
+    p.add_argument("--force", action="store_true", help="classify again even if a prediction already exists")
+    p.set_defaults(func=cmd_evaluate)
 
     p = sub.add_parser("logs", help="show recent pipeline events in chronological order")
     p.add_argument("--doc-id")

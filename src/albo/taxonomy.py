@@ -1,4 +1,4 @@
-"""Document taxonomy (Gantt task 7) and fields to extract (task 9)."""
+"""Document taxonomy (Gantt task 7)."""
 from __future__ import annotations
 
 from enum import Enum
@@ -10,34 +10,6 @@ class DocType(str, Enum):
     ORDINANCE = "ORDINANCE"
     OTHER = "OTHER"
     UNCERTAIN = "UNCERTAIN"
-
-
-# Types for which the four base fields are expected.
-CORE_TYPES = (DocType.DELIBERATION, DocType.DETERMINATION, DocType.ORDINANCE)
-
-FIELDS = ("municipality", "number", "date", "subject")
-
-DELIBERATION_FIELDS = ("classifica", "organo_deliberante", "esito_votazione", "firmatari")
-
-DETERMINATION_FIELDS = ("ufficio_responsabile", "firmatario")
-
-ORDINANCE_FIELDS = ("organo_emittente", "luoghi", "valida_dal", "valida_al", "prescrizioni",
-                    "firmatario", "responsabile_procedimento")
-OTHER_FIELDS = ("sottocategoria",)
-DETAIL_FIELDS = set(OTHER_FIELDS + DELIBERATION_FIELDS + DETERMINATION_FIELDS + ORDINANCE_FIELDS)
-
-
-def record_fields(doc_type: str) -> tuple[str, ...]:
-    common = FIELDS
-    if doc_type == DocType.DELIBERATION:
-        return (*common, *DELIBERATION_FIELDS)
-    if doc_type == DocType.DETERMINATION:
-        return (*common, *DETERMINATION_FIELDS)
-    if doc_type == DocType.ORDINANCE:
-        return (*common, *ORDINANCE_FIELDS)
-    if doc_type == DocType.OTHER:
-        return ("municipality", "date", "subject", *OTHER_FIELDS)
-    return common
 
 
 # Keywords found in the type label declared by the notice board.

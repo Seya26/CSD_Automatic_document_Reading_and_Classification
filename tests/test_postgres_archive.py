@@ -54,9 +54,13 @@ def test_archive_twice(env, tmp_path, monkeypatch):
     archive(db)
     with psycopg.connect() as conn:
         conn.execute("SET search_path TO archivio_comunale, pg_catalog")
-        for table, count in (("documenti", 5), ("file_originali", 5), ("delibere", 2),
-                             ("determinazioni", 1), ("ordinanze", 1), ("altro", 1)):
+        for table, count in (("documenti", 5), ("file_originali", 5), ("delibere", 0),
+                             ("determinazioni", 0), ("ordinanze", 0), ("altro", 0)):
             assert conn.execute(f"SELECT count(*) FROM {table}").fetchone()[0] == count
+        assert conn.execute(
+            "SELECT categoria, count(*) FROM documenti WHERE ente IS NULL AND data_atto IS NULL"
+            " AND oggetto IS NULL GROUP BY categoria ORDER BY categoria"
+        ).fetchall() == [("Altro", 1), ("delibera", 2), ("determinazione", 1), ("ordinanza", 1)]
         signed, = conn.execute(
             "SELECT b.contenuto, b.nome_originale "
             "FROM buste_firmate b JOIN file_originali f ON f.id=b.file_pdf_id"
@@ -64,122 +68,61 @@ def test_archive_twice(env, tmp_path, monkeypatch):
         assert signed == (envelope, "d1.pdf.p7m")
         assert conn.execute("SELECT count(*) FROM file_originali WHERE da_revisionare").fetchone()[0] == 0
         assert conn.execute("SELECT count(DISTINCT documento_id) FROM file_originali").fetchone()[0] == 5
-        other_file, document_id, subject, issued, subcategory = conn.execute(
-            "SELECT f.id, d.id, d.oggetto, d.data_atto, a.sottocategoria FROM file_originali f "
-            "JOIN documenti d ON d.id=f.documento_id JOIN altro a ON a.documento_id=d.id "
-            "WHERE d.categoria='Altro'"
-        ).fetchone()
-        assert (subject, issued, subcategory) == (None, None, "Chiusura uffici")
-        other = json.loads(db.latest_prediction(ids["d4"])["record_json"])
-        # An older prediction can be exported without erasing the AI label.
-        label = other.pop("sottocategoria")
-        other["subject"]["value"] = "Chiusura uffici"
-        other["date"]["value"] = "illeggibile"
-        assert publish(conn, other_file, {"record_json": json.dumps(other)}) == "già archiviato"
-        other["subject"]["value"] = None
-        other["date"]["value"] = "10/03/2025"
-        assert publish(conn, other_file, {"record_json": json.dumps(other)}) == "già archiviato"
-        assert conn.execute(
-            "SELECT a.sottocategoria, d.oggetto, d.data_atto::text FROM altro a "
-            "JOIN documenti d ON d.id=a.documento_id WHERE d.id=%s", (document_id,)
-        ).fetchone() == ("Chiusura uffici", "Chiusura uffici", "2025-03-10")
-        # A document migrated from the previous schema has an empty subcategory.
-        conn.execute("UPDATE altro SET sottocategoria=NULL WHERE documento_id=%s", (document_id,))
-        other["sottocategoria"] = label
-        assert publish(conn, other_file, {"record_json": json.dumps(other)}) == "già archiviato"
-        assert conn.execute("SELECT sottocategoria FROM altro WHERE documento_id=%s",
-                            (document_id,)).fetchone() == ("Chiusura uffici",)
-        pred = db.latest_prediction(ids["d1"])
-        enriched = json.loads(pred["record_json"])
-        for key, value in (("numero_documento", "390"), ("classifica", "6.5"),
-                           ("organo_deliberante", "Giunta comunale"), ("esito_votazione", "voti unanimi")):
-            enriched[key] = {"value": value}
         file_id = conn.execute("SELECT id FROM file_originali WHERE encode(sha256,'hex') LIKE %s",
                                (ids["d1"] + "%",)).fetchone()[0]
-        publish(conn, file_id, {"record_json": json.dumps(enriched)})
-        row = conn.execute("SELECT b.numero_delibera,b.classifica,"
-                           "b.organo_deliberante,b.esito_votazione FROM documenti d JOIN delibere b "
-                           "ON b.documento_id=d.id JOIN file_originali f ON f.documento_id=d.id "
-                           "WHERE f.id=%s", (file_id,)).fetchone()
-        assert row == (enriched["number"]["value"], "6.5", "Giunta comunale", "voti unanimi")
-        scan, present = conn.execute(
-            "SELECT * FROM acquisisci_file(%s,%s,%s)", (b"scan fixture", "scan.pdf", "application/pdf")
-        ).fetchone()
-        assert not present
-        assert "possibile copia" in publish(conn, scan, db.latest_prediction(ids["d1"]))
-        assert conn.execute("SELECT documento_id FROM file_originali WHERE id=%s", (scan,)).fetchone() == (None,)
+        # The same file proposed with another category is reported, never overwritten.
+        other = {"record_json": json.dumps({"doc_type": "ORDINANCE"})}
+        assert "conflitto" in publish(conn, file_id, other)
+        assert conn.execute("SELECT d.categoria FROM documenti d JOIN file_originali f ON f.documento_id=d.id"
+                            " WHERE f.id=%s", (file_id,)).fetchone() == ("delibera",)
 
 
-def test_publish_determination_mapping():
-    from unittest.mock import MagicMock
-    conn = MagicMock()
-    record = {"doc_type": "DETERMINATION"}
-    for key, value in {"municipality": "Pesaro", "number": "2748", "date": "15/10/2026",
-                       "subject": "Opposizione avverso verbale", "numero_documento": "3085",
-                       "ufficio_responsabile": "Servizio Ufficio Verbali", "firmatario": "Francesca Muzzini"}.items():
-        record[key] = {"value": value}
-    conn.execute.return_value.fetchone.side_effect = [(None,), (42,)]
-    conn.execute.return_value.fetchall.return_value = []
-    assert "scheda archiviata" in publish(conn, 1, {"record_json": json.dumps(record)})
-    calls = [c.args for c in conn.execute.call_args_list]
-    assert any("INSERT INTO documenti(" in c[0] and c[1] == ("determinazione", "Comune di Pesaro", "2026-10-15", "Opposizione avverso verbale") for c in calls)
-    assert any("INSERT INTO determinazioni(" in c[0] and c[1] == (42, "2748", "Servizio Ufficio Verbali", "Francesca Muzzini") for c in calls)
-    assert all("numero_atto" not in c[0] for c in calls)
-
-
-def test_publish_normalizes_existing_ente():
+def _mock_conn(*rows):
     from unittest.mock import MagicMock
 
     conn = MagicMock()
-    record = {
-        "doc_type": "DETERMINATION",
-        "municipality": {"value": "Comune di Pesaro"},
-        "number": {"value": "2748"},
-        "date": {"value": "15/10/2026"},
-        "subject": {"value": "Opposizione avverso verbale"},
-    }
-    conn.execute.return_value.fetchone.side_effect = [
-        (42,),
-        (42, "determinazione", "Pesaro", "2748", "2026-10-15", "Opposizione avverso verbale", None, None),
-    ]
-
-    assert publish(conn, 1, {"record_json": json.dumps(record)}) == "già archiviato"
-    assert any(
-        call.args[0] == "UPDATE documenti SET ente=%s WHERE id=%s"
-        and call.args[1] == ("Comune di Pesaro", 42)
-        for call in conn.execute.call_args_list
-    )
+    conn.execute.return_value.fetchone.side_effect = list(rows)
+    return conn
 
 
-@pytest.mark.skipif(os.getenv("ALBO_TEST_POSTGRES") != "1", reason="requires disposable PostgreSQL")
-@pytest.mark.parametrize("doc_type, collection, lines, table, columns, expected", [
-    ("ORDINANCE", "luoghi", "Largo Volontari del Sangue\nVia Roma", "ordinanze_luoghi",
-     "luogo_interessato", [("Largo Volontari del Sangue",), ("Via Roma",)]),
-    ("DELIBERATION", "firmatari", "Mario Rossi | Presidente\nAnna Verdi | Segretaria",
-     "delibere_firmatari", "nome, ruolo", [("Mario Rossi", "Presidente"), ("Anna Verdi", "Segretaria")]),
+def _sql(conn):
+    return [call.args for call in conn.execute.call_args_list]
+
+
+def test_publish_creates_document_with_category_only():
+    conn = _mock_conn((None,), (42,))
+    prediction = {"record_json": json.dumps({"doc_type": "DETERMINATION", "type_evidence": "DETERMINA"})}
+    assert publish(conn, 7, prediction, "Pesaro") == "scheda archiviata, documento 42"
+    calls = _sql(conn)
+    assert ("INSERT INTO documenti(categoria, ente) VALUES (%s, %s) RETURNING id",
+            ("determinazione", "Comune di Pesaro")) in calls
+    assert ("UPDATE file_originali SET documento_id=%s WHERE id=%s", (42, 7)) in calls
+    for table in ("determinazioni", "delibere", "ordinanze", "altro"):
+        assert not any(f"INSERT INTO {table}" in call[0] for call in calls)
+
+
+@pytest.mark.parametrize("doc_type, category", [
+    ("DELIBERATION", "delibera"), ("DETERMINATION", "determinazione"),
+    ("ORDINANCE", "ordinanza"), ("OTHER", "Altro"),
 ])
-def test_archive_repeated_details(doc_type, collection, lines, table, columns, expected):
-    import psycopg
+def test_publish_maps_categories_without_issuer(doc_type, category):
+    conn = _mock_conn((None,), (1,))
+    assert publish(conn, 3, {"record_json": json.dumps({"doc_type": doc_type})}).startswith("scheda archiviata")
+    assert ("INSERT INTO documenti(categoria, ente) VALUES (%s, %s) RETURNING id", (category, None)) in _sql(conn)
 
-    values = {"municipality": "Comune di Pesaro", "number": "2194", "date": "21/10/2026",
-              "subject": "Regolamentazione della viabilita", collection: lines}
-    if doc_type == "ORDINANCE":
-        values.update(organo_emittente="Direzione Sicurezza Urbana Integrata", numero_proposta="2272",
-                      valida_dal="28/10/2026", valida_al="08/11/2026", firmatario="Francesca Muzzini",
-                      responsabile_procedimento="Barbara Savelli", prescrizioni="Divieto di sosta")
-    prediction = {"record_json": json.dumps({"doc_type": doc_type,
-                                 **{key: {"value": value} for key, value in values.items()}})}
-    with psycopg.connect() as conn:
-        conn.execute("SET search_path TO archivio_comunale, pg_catalog")
-        file_id = conn.execute("SELECT file_id FROM acquisisci_file(%s,%s,%s)",
-                               (doc_type.encode(), "esempio.pdf", "application/pdf")).fetchone()[0]
-        assert "scheda archiviata" in publish(conn, file_id, prediction)
-        assert "già archiviato" in publish(conn, file_id, prediction)
-        doc_id = conn.execute("SELECT documento_id FROM file_originali WHERE id=%s", (file_id,)).fetchone()[0]
-        assert conn.execute(f"SELECT {columns} FROM {table} WHERE documento_id=%s ORDER BY id",
-                            (doc_id,)).fetchall() == expected
-        if doc_type == "ORDINANCE":
-            assert conn.execute("SELECT o.numero_ordinanza "
-                                "FROM documenti d JOIN ordinanze o ON o.documento_id=d.id WHERE d.id=%s",
-                                (doc_id,)).fetchone() == ("2194",)
-        conn.rollback()
+
+def test_publish_already_linked_file():
+    prediction = {"record_json": json.dumps({"doc_type": "DETERMINATION"})}
+    same = _mock_conn((42,), ("determinazione",))
+    assert publish(same, 1, prediction) == "già archiviato"
+    different = _mock_conn((42,), ("delibera",))
+    assert publish(different, 1, prediction) == (
+        "conflitto con la scheda archiviata: categoria delibera, proposta determinazione")
+    for conn in (same, different):
+        assert not any(call[0].startswith(("INSERT", "UPDATE")) for call in _sql(conn))
+
+
+def test_publish_leaves_uncertain_unlinked():
+    conn = _mock_conn()
+    assert publish(conn, 1, {"record_json": json.dumps({"doc_type": "UNCERTAIN"})}) == "categoria incerta"
+    assert _sql(conn) == []
