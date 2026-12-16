@@ -7,13 +7,15 @@ import json
 import sys
 from pathlib import Path
 
-from .config import get_settings
-from .db import Database
-from .pipeline_log import format_event, pipeline_run
+from .config import get_settings, move_legacy_layout
+from .core.db import Database
+from .core.pipeline_log import format_event, pipeline_run
 
 
 def _db() -> tuple[Database, "object"]:
     settings = get_settings()
+    for move in move_legacy_layout(settings):
+        print(f"Spostato nella nuova struttura: {move}", file=sys.stderr)
     return Database(settings.db_path), settings
 
 
@@ -24,7 +26,7 @@ def cmd_stats(args: argparse.Namespace) -> None:
 
 
 def cmd_export_schema(args: argparse.Namespace) -> None:
-    from .schema import OutputRecord
+    from .core.schema import OutputRecord
 
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -63,12 +65,14 @@ def cmd_classify(args: argparse.Namespace) -> None:
 
 
 def cmd_export_final(args: argparse.Namespace) -> None:
-    db, _ = _db()
+    db, settings = _db()
     records = db.final_records()
-    with Path(args.out).open("w", encoding="utf-8") as fh:
+    out = Path(args.out) if args.out else settings.output_dir / "final_records.jsonl"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with out.open("w", encoding="utf-8") as fh:
         for record in records:
             fh.write(json.dumps(record, ensure_ascii=False) + "\n")
-    print(f"{len(records)} final records written to {args.out}")
+    print(f"{len(records)} final records written to {out}")
 
 
 def cmd_logs(args: argparse.Namespace) -> None:
@@ -92,67 +96,34 @@ def cmd_logs(args: argparse.Namespace) -> None:
 
 
 def cmd_archive(args: argparse.Namespace) -> None:
-    from .postgres_archive import archive
+    from .output.postgres_archive import archive
 
     db, _ = _db()
     archive(db, args.check)
 
 
 def cmd_log_last_file_json(_args: argparse.Namespace) -> None:
-    from .postgres_archive import last_file_json
+    from .output.postgres_archive import last_file_json
 
     print(json.dumps(last_file_json(), indent=2, ensure_ascii=False, default=str))
 
 
 def cmd_process_file(args: argparse.Namespace) -> None:
-    from .ingestion.ingest import ingest_bytes
-    from .llm.client import create_client
-    from .llm.classify import classify_document
-    from .llm.prompts import PROMPT_VERSION
-    from .postgres_archive import archive
-    from .preprocessing.store import preprocess_document
+    from .pipeline import process_file
 
-    path = Path(args.pdf)
-    data = path.read_bytes()
     db, settings = _db()
-    doc_id, _ = ingest_bytes(
-        db, settings, data, municipality=args.municipality or "", original_name=path.name
-    )
-    override = (args.municipality or "").strip()
-    changed_override = bool(override and db.get_document(doc_id)["explicit_municipality"] != override)
-    if changed_override:
-        db.run("UPDATE documents SET municipality=?, explicit_municipality=? WHERE doc_id=?",
-               (override, override, doc_id))
+    process_file(db, settings, Path(args.pdf), municipality=args.municipality, force=args.force)
 
-    def raise_stage_error(stage: str) -> None:
-        entry = db.one("SELECT message FROM processing_log WHERE doc_id=? AND stage=? AND status='error'"
-                       " ORDER BY id DESC LIMIT 1", (doc_id, stage))
-        archive(db, doc_id=doc_id)
-        raise RuntimeError(f"Supervisione tecnica richiesta. {stage}: {entry['message'] if entry else 'errore'}")
 
-    if preprocess_document(db, settings, doc_id) == "error":
-        raise_stage_error("preprocess")
-    current = db.current_text(doc_id)
-    prediction = db.latest_prediction(doc_id)
-    # A saved prediction (UNCERTAIN included) for the same text, model and prompt is reused;
-    # the municipality is document metadata only, so changing it does not require a new classification.
-    if (not args.force and prediction and prediction["text_version"] == current["version"]
-            and prediction["model"] == settings.classification_model and prediction["prompt_version"] == PROMPT_VERSION):
-        db.log(doc_id, "classify", "cached", f"Riutilizzata proposta {prediction['id']} ({prediction['model']}) | Categoria: "
-               f"{json.loads(prediction['record_json'])['doc_type']}")
-    else:
-        try:
-            client = create_client(settings)
-        except (RuntimeError, ValueError) as exc:
-            db.log(doc_id, "classify", "error", str(exc))
-            raise_stage_error("classify")
-        if classify_document(db, settings, client, doc_id) == "error":
-            raise_stage_error("classify")
-    if archive(db, doc_id=doc_id) is False:
-        category = json.loads(db.latest_prediction(doc_id)["record_json"])["doc_type"]
-        if category == "UNCERTAIN":
-            raise RuntimeError("Categoria incerta: PDF archiviato, da verificare da parte dell'operatore")
-        raise RuntimeError("Scheda da verificare nell'archivio PostgreSQL")
+def cmd_ui(args: argparse.Namespace) -> None:
+    import subprocess
+
+    app = Path(__file__).parent / "ui" / "app.py"
+    command = [sys.executable, "-m", "streamlit", "run", str(app), "--server.port", str(args.port)]
+    try:
+        subprocess.run(command, check=False)
+    except KeyboardInterrupt:
+        pass
 
 
 def cmd_evaluate(args: argparse.Namespace) -> None:
@@ -207,16 +178,20 @@ def main(argv: list[str] | None = None) -> None:
     p.set_defaults(func=cmd_classify)
 
     p = sub.add_parser("export-final", help="final JSON records as JSON Lines")
-    p.add_argument("--out", default="data/final_records.jsonl")
+    p.add_argument("--out", help="default data/output/final_records.jsonl")
     p.set_defaults(func=cmd_export_final)
 
     p = sub.add_parser("evaluate", help="compare the classification with a labelled CSV")
     p.add_argument("--dir", required=True, help="folder with the PDF/P7M files named after file_code")
     p.add_argument("--gold", required=True, help="ground truth CSV (file_code, doc_type, ...)")
     p.add_argument("--split", choices=("dev", "test"), help="evaluate only the rows of this split")
-    p.add_argument("--out", help="output folder (default data/eval/<date-time>_<model>)")
+    p.add_argument("--out", help="output folder (default data/output/eval/<date-time>_<model>)")
     p.add_argument("--force", action="store_true", help="classify again even if a prediction already exists")
     p.set_defaults(func=cmd_evaluate)
+
+    p = sub.add_parser("ui", help="open the web interface (Streamlit)")
+    p.add_argument("--port", type=int, default=8501)
+    p.set_defaults(func=cmd_ui)
 
     p = sub.add_parser("logs", help="show recent pipeline events in chronological order")
     p.add_argument("--doc-id")

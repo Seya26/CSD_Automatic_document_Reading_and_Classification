@@ -5,7 +5,7 @@ import sqlite3
 
 import pytest
 
-from albo.db import Database
+from albo.core.db import Database
 from albo.evaluation.ground_truth import GroundTruthError, index_files, read_ground_truth
 from albo.evaluation.metrics import classification_metrics
 from albo.evaluation.runner import run_evaluation

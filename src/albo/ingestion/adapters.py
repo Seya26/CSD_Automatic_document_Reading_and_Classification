@@ -9,7 +9,7 @@ import yaml
 from bs4 import BeautifulSoup
 
 from ..config import Settings
-from ..values import parse_date
+from ..core.values import parse_date
 from .base import BaseAdapter, RemoteDoc
 
 

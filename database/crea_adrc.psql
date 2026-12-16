@@ -10,11 +10,11 @@ SELECT to_regnamespace('archivio_comunale') IS NULL AS installare \gset
                    WHERE table_schema='archivio_comunale' AND table_name='documenti'
                    AND column_name='numero_atto') AS migrare_numeri \gset
     \if :migrare_numeri
-        \ir migra_numeri_delibere.sql
+        \ir migrations/migra_numeri_delibere.sql
     \endif
-    \ir migra_altro.sql
-    \ir migra_provenienza.sql
-    \ir migra_revisione.sql
+    \ir migrations/migra_altro.sql
+    \ir migrations/migra_provenienza.sql
+    \ir migrations/migra_revisione.sql
 \endif
 
 DO $$

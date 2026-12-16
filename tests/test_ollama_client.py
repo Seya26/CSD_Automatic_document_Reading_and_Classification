@@ -1,7 +1,7 @@
 import json
 
 from albo.llm.client import OllamaClient
-from albo.schema import EXTRACTION_TOOL
+from albo.core.schema import EXTRACTION_TOOL
 
 
 def test_ollama_client_returns_structured_json(monkeypatch):

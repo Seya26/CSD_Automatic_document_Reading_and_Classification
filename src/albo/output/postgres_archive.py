@@ -8,14 +8,16 @@ from getpass import getpass
 from sqlite3 import Row
 from typing import TYPE_CHECKING
 
-from .config import get_settings, resolve_raw_pdf
-from .db import Database
-from .values import canonical_municipality
+from ..config import get_settings, resolve_raw_pdf
+from ..core.db import Database
+from ..core.values import canonical_municipality
 
 if TYPE_CHECKING:
     from psycopg import Connection
     from psycopg.rows import TupleRow
 
+
+PENDING_REVIEW = "in attesa di revisione umana"
 
 TYPES = {
     "DELIBERATION": "delibera",
@@ -177,7 +179,7 @@ def archive(db: Database, check: bool = False, *, doc_id: str | None = None) -> 
             raise
         raise RuntimeError('Installa il driver con python -m pip install -e ".[postgres]"') from exc
 
-    from .llm.prompts import PROMPT_VERSION
+    from ..llm.prompts import PROMPT_VERSION
 
     dbname = os.getenv("PGDATABASE", "adrc")
     user = os.getenv("PGUSER", "postgres")
@@ -196,12 +198,12 @@ def archive(db: Database, check: bool = False, *, doc_id: str | None = None) -> 
                 raise ValueError("Tabelle mancanti: " + ", ".join(sorted(missing)))
             conn.execute("SELECT 'archivio_comunale.acquisisci_file(bytea,text,text)'::regprocedure")
             if "buste_firmate" not in {row[0] for row in actual}:
-                raise ValueError("Applicare database/migra_provenienza.sql")
+                raise ValueError("Applicare database/migrations/migra_provenienza.sql")
             if conn.execute(
                 "SELECT 1 FROM information_schema.columns WHERE table_schema='archivio_comunale'"
                 " AND table_name='file_originali' AND column_name='da_revisionare'"
             ).fetchone() is None:
-                raise ValueError("Applicare database/migra_revisione.sql")
+                raise ValueError("Applicare database/migrations/migra_revisione.sql")
             print(f"PostgreSQL: {dbname}.archivio_comunale")
             if check:
                 return True
@@ -215,18 +217,23 @@ def archive(db: Database, check: bool = False, *, doc_id: str | None = None) -> 
                     file_id, present = store_original(conn, doc)
                     envelope_count = store_signed_envelopes(conn, db, active_doc, file_id)
                     prediction = db.latest_prediction(doc["doc_id"])
+                    review = db.latest_review(doc["doc_id"])
                     pdf_status = "PDF presente" if present else "PDF acquisito"
                     if envelope_count:
                         pdf_status += f", buste firmate conservate: {envelope_count}"
-                    # UNCERTAIN or failed classification: the file is archived and stays to be reviewed.
-                    if doc["needs_review"]:
+                    # Only the category chosen by a person is published. Until then (and for UNCERTAIN
+                    # or failed classifications) the file is archived and stays to be reviewed.
+                    if review:
+                        decision = {"record_json": json.dumps({"doc_type": review["doc_type"]})}
+                        outcome = publish(conn, file_id, decision, doc["explicit_municipality"])
+                    elif doc["needs_review"]:
                         outcome = "classificazione da verificare"
                     elif prediction is None:
                         outcome = "classificazione assente"
                     elif prediction["prompt_version"] != PROMPT_VERSION:
                         outcome = "classificazione da aggiornare"
                     else:
-                        outcome = publish(conn, file_id, prediction, doc["explicit_municipality"])
+                        outcome = PENDING_REVIEW
                     published = outcome.startswith("scheda archiviata") or outcome == "già archiviato"
                     conn.execute(
                         "UPDATE file_originali SET da_revisionare=%s WHERE id=%s"
@@ -235,7 +242,8 @@ def archive(db: Database, check: bool = False, *, doc_id: str | None = None) -> 
                     )
                 if not published:
                     all_published = False
-                    db.run("UPDATE documents SET needs_review=1 WHERE doc_id=?", (active_doc,))
+                    if outcome != PENDING_REVIEW:  # needs_review flags problems, not the ordinary review
+                        db.run("UPDATE documents SET needs_review=1 WHERE doc_id=?", (active_doc,))
                 sheet_status = "Scheda pubblicata" if published else "Scheda da verificare"
                 status = f"{pdf_status} | {sheet_status} ({outcome})"
                 db.log(active_doc, "archive", "completed" if published else "warning",

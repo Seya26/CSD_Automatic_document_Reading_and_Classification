@@ -6,7 +6,7 @@ import pytest
 from albo.ingestion import ingest_local
 from albo.llm import classify_all
 from albo.preprocessing import preprocess_all
-from albo.schema import OutputRecord
+from albo.core.schema import OutputRecord
 
 from conftest import FakeClient, make_pdf
 
@@ -59,7 +59,7 @@ def test_process_file_limits_work_to_selected_pdf(env, tmp_path, monkeypatch):
     db.run("UPDATE documents SET original_name=NULL")  # previously imported PDFs
     archived = []
     monkeypatch.setattr("albo.llm.client.OllamaClient", lambda *args: FakeClient(fake_model))
-    monkeypatch.setattr("albo.postgres_archive.archive", lambda db, *, doc_id: archived.append(doc_id))
+    monkeypatch.setattr("albo.output.postgres_archive.archive", lambda db, *, doc_id: archived.append(doc_id))
     main(["process-file", str(path)])
     assert len(archived) == 1
     assert db.get_document(archived[0])["original_name"] == "delibera.pdf"
@@ -107,23 +107,33 @@ def build(env, tmp_path):
     return settings, db, ids
 
 
+def confirm_all(db):
+    """A reviewer confirms every proposal of the model."""
+    for doc in db.list_documents():
+        db.add_review(doc["doc_id"], json.loads(db.latest_prediction(doc["doc_id"])["record_json"])["doc_type"])
+
+
 def test_full_flow(env, tmp_path):
     settings, db, ids = build(env, tmp_path)
     assert classify_all(db, settings, FakeClient(fake_model)) == {"classified": 5, "uncertain": 0, "error": 0}
     assert classify_all(db, settings, FakeClient(fake_model)) == {"classified": 0, "uncertain": 0, "error": 0}
+    assert db.final_records() == []  # nothing is final until a person has reviewed it
+    confirm_all(db)
     assert {record["doc_id"] for record in db.final_records()} == set(ids.values())
     for record in db.final_records():
         OutputRecord.model_validate(record)
         assert set(record) == {"doc_type", "type_evidence", "type_confidence", "schema_version", "doc_id",
-                               "provenance"}
+                               "provenance", "review"}
+        assert record["review"]["proposed_doc_type"] == record["doc_type"]
     assert db.q("SELECT id FROM processing_log WHERE stage='classify' AND status='started'")
     assert db.q("SELECT id FROM processing_log WHERE stage='classify' AND status='classified'")
 
 
 def test_previous_predictions_imported_once(env, tmp_path):
-    from albo.db import Database
+    from albo.core.db import Database
     settings, db, ids = build(env, tmp_path)
     classify_all(db, settings, FakeClient(fake_model))
+    confirm_all(db)
     with db.conn() as conn:
         conn.execute("ALTER TABLE extractions RENAME TO predictions")
         conn.execute("DROP INDEX idx_extractions_doc")
@@ -187,7 +197,7 @@ def test_reimport_reclassifies_when_prompt_changes(env, tmp_path, monkeypatch):
     path = make_pdf(tmp_path / "duplicate.pdf", DOCS["d1"][2])
     monkeypatch.setattr("albo.llm.client.create_client", lambda settings: FakeClient(fake_model))
     archived = []
-    monkeypatch.setattr("albo.postgres_archive.archive", lambda db, *, doc_id: archived.append(doc_id))
+    monkeypatch.setattr("albo.output.postgres_archive.archive", lambda db, *, doc_id: archived.append(doc_id))
     main(["process-file", str(path)])
     doc_id = archived[0]
     db.run("UPDATE extractions SET prompt_version='old'")
@@ -215,6 +225,7 @@ def test_partial_ocr_and_explicit_municipality(env, tmp_path, monkeypatch):
     doc_id, _ = ingest_bytes(db, settings, path.read_bytes(), municipality="Pesaro")
     assert preprocess_all(db, settings)["new"] == 1
     assert classify_all(db, settings, FakeClient(fake_model))["classified"] == 1
+    confirm_all(db)
     assert db.final_records()[0]["doc_type"] == "DELIBERATION"
     assert db.get_document(doc_id)["municipality"] == "Pesaro"
     assert db.get_document(doc_id)["needs_review"] == 0
@@ -230,7 +241,7 @@ def test_failed_classification_archives_original_and_requests_review(env, tmp_pa
         return {"doc_type": "DELIBERA"}
     archived = []
     monkeypatch.setattr("albo.llm.client.create_client", lambda settings: FakeClient(malformed))
-    monkeypatch.setattr("albo.postgres_archive.archive", lambda db, doc_id: archived.append(doc_id))
+    monkeypatch.setattr("albo.output.postgres_archive.archive", lambda db, doc_id: archived.append(doc_id))
     with pytest.raises(SystemExit) as exc:
         main(["process-file", str(path)])
     assert exc.value.code == 1
@@ -322,7 +333,7 @@ def test_three_field_answer_is_saved_and_quote_checked(env, tmp_path):
     from io import StringIO
     from albo.cli import main
     from albo.ingestion.ingest import ingest_bytes
-    from albo.pipeline_log import pipeline_run
+    from albo.core.pipeline_log import pipeline_run
 
     settings, db = env
     doc_id, _ = ingest_bytes(db, settings, make_pdf(tmp_path / "a.pdf", DOCS["d2"][2]).read_bytes(),
@@ -410,7 +421,7 @@ def test_process_file_reuses_uncertain_prediction(env, tmp_path, monkeypatch):
 
     monkeypatch.setattr("albo.llm.client.create_client", lambda settings: FakeClient(uncertain))
     archived = []
-    monkeypatch.setattr("albo.postgres_archive.archive", lambda db, *, doc_id: archived.append(doc_id) or False)
+    monkeypatch.setattr("albo.output.postgres_archive.archive", lambda db, *, doc_id: archived.append(doc_id) or False)
     for _ in range(2):
         with pytest.raises(SystemExit):
             main(["process-file", str(path)])
@@ -419,3 +430,167 @@ def test_process_file_reuses_uncertain_prediction(env, tmp_path, monkeypatch):
     with pytest.raises(SystemExit):
         main(["process-file", "--force", str(path)])
     assert len(calls) == 2
+
+
+def test_classified_pdfs_are_copied_into_category_folders(env, tmp_path):
+    from albo.output.filing import file_document
+
+    settings, db = env
+    folder = tmp_path / "uploads"
+    folder.mkdir()
+    for key in ("d1", "d2", "d3", "d4"):
+        make_pdf(folder / f"{key}.pdf", DOCS[key][2])
+    ingest_local(db, settings, folder, CAMERINO)
+    preprocess_all(db, settings)
+    classify_all(db, settings, FakeClient(fake_model))
+    out = settings.classified_dir
+    assert sorted(p.relative_to(out).as_posix() for p in out.rglob("*.pdf")) == [
+        "DELIBERATION/d1.pdf", "DETERMINATION/d2.pdf", "ORDINANCE/d3.pdf", "OTHER/d4.pdf"]
+
+    # A new classification moves the copy to the new category.
+    doc_id = next(d["doc_id"] for d in db.list_documents() if d["original_name"] == "d4.pdf")
+    file_document(db, settings, doc_id, "UNCERTAIN")
+    assert not (out / "OTHER" / "d4.pdf").exists()
+    assert (out / "UNCERTAIN" / "d4.pdf").is_file()
+
+
+def test_old_flat_data_folder_is_moved_once(env, tmp_path):
+    from albo.cli import main
+
+    settings, db = env
+    data = settings.data_dir
+    # Layout before the reorganisation: database and raw PDFs directly in data/.
+    folder = tmp_path / "uploads"
+    folder.mkdir()
+    make_pdf(folder / "delibera.pdf", DOCS["d1"][2])
+    ingest_local(db, settings, folder, CAMERINO)
+    settings.db_path.replace(data / "albo.db")
+    settings.raw_dir.replace(data / "raw")
+    (data / "eval" / "run1").mkdir(parents=True)
+    (data / "eval" / "run1" / "predictions.csv").write_text("x", encoding="utf-8")
+    (settings.output_dir / "eval" / "run0").mkdir(parents=True)  # already moved by git
+
+    main(["stats"])
+    assert not (data / "albo.db").exists() and settings.db_path.is_file()
+    assert not (data / "raw").exists() and any(settings.raw_dir.rglob("*.pdf"))
+    assert not (data / "eval").exists()
+    assert {p.name for p in (settings.output_dir / "eval").iterdir()} == {"run0", "run1"}
+    # The stored paths still point at data/raw: the PDF is found in data/work/raw.
+    preprocess_all(db, settings)
+    assert db.current_text(db.list_documents()[0]["doc_id"]) is not None
+
+
+def _fails_on_ordinance(user: str) -> dict:
+    return {} if "N. 18 del 20/05/2025" in user else fake_model(user)
+
+
+def test_inbox_is_emptied_of_classified_files_only(env, tmp_path):
+    settings, db = env
+    inbox = settings.inbox_dir
+    inbox.mkdir(parents=True)
+    other = tmp_path / "eval_pdf"
+    other.mkdir()
+    for key in ("d1", "d2", "d3"):
+        make_pdf(inbox / f"{key}.pdf", DOCS[key][2])
+    make_pdf(other / "d4.pdf", DOCS["d4"][2])
+    ingest_local(db, settings, inbox)
+    ingest_local(db, settings, other)
+    preprocess_all(db, settings)
+    assert classify_all(db, settings, FakeClient(_fails_on_ordinance)) == {"classified": 3, "uncertain": 0, "error": 1}
+
+    # d3 got no valid answer: it stays to be retried. The other folder is never touched.
+    assert sorted(p.name for p in inbox.iterdir()) == ["d3.pdf"]
+    assert (other / "d4.pdf").is_file()
+    assert (settings.classified_dir / "DELIBERATION" / "d1.pdf").is_file()
+    assert (settings.classified_dir / "OTHER" / "d4.pdf").is_file()
+
+    classify_all(db, settings, FakeClient(fake_model))
+    assert list(inbox.iterdir()) == []
+    assert (settings.classified_dir / "ORDINANCE" / "d3.pdf").is_file()
+    assert db.q("SELECT * FROM inbox_files") == []
+
+
+def test_inbox_file_of_an_already_classified_document_is_removed(env):
+    settings, db = env
+    inbox = settings.inbox_dir
+    inbox.mkdir(parents=True)
+    original = make_pdf(inbox / "d1.pdf", DOCS["d1"][2]).read_bytes()
+    ingest_local(db, settings, inbox)
+    preprocess_all(db, settings)
+    classify_all(db, settings, FakeClient(fake_model))
+    assert list(inbox.iterdir()) == []
+
+    (inbox / "copia.pdf").write_bytes(original)  # same document, put back with another name
+    ingest_local(db, settings, inbox)
+    classify_all(db, settings, FakeClient(lambda user: pytest.fail("the model must not be called")))
+    assert list(inbox.iterdir()) == []
+
+
+def test_inbox_file_changed_after_import_is_kept(env):
+    from albo.output.filing import file_document
+
+    settings, db = env
+    inbox = settings.inbox_dir
+    inbox.mkdir(parents=True)
+    path = make_pdf(inbox / "atto.pdf", DOCS["d1"][2])
+    ingest_local(db, settings, inbox)
+    make_pdf(path, DOCS["d2"][2])  # replaced by another act with the same name
+    file_document(db, settings, db.list_documents()[0]["doc_id"], "DELIBERATION")
+    assert path.is_file()
+
+
+def test_human_review_prevails_over_the_model(env, tmp_path):
+    settings, db = env
+    folder = tmp_path / "uploads"
+    folder.mkdir()
+    make_pdf(folder / "avviso.pdf", DOCS["d4"][2])
+    ingest_local(db, settings, folder)
+    preprocess_all(db, settings)
+    classify_all(db, settings, FakeClient(fake_model))
+    doc_id = db.list_documents()[0]["doc_id"]
+    out = settings.classified_dir
+    assert db.get_document(doc_id)["human_reviewed"] == 0 and db.latest_review(doc_id) is None
+    assert (out / "OTHER" / "avviso.pdf").is_file()
+
+    # The reviewer corrects the proposal: the file moves and the decision is final.
+    with pytest.raises(ValueError):
+        db.add_review(doc_id, "UNCERTAIN")
+    db.add_review(doc_id, "ORDINANCE", reviewer="mario", note="ordinanza mascherata da avviso")
+    from albo.output.filing import file_document
+    file_document(db, settings, doc_id, "OTHER")
+    assert db.get_document(doc_id)["human_reviewed"] == 1
+    assert (out / "ORDINANCE" / "avviso.pdf").is_file() and not (out / "OTHER" / "avviso.pdf").exists()
+    record, = db.final_records()
+    assert record["doc_type"] == "ORDINANCE"
+    assert record["review"] == {"proposed_doc_type": "OTHER", "reviewer": "mario",
+                                "reviewed_at": record["review"]["reviewed_at"], "note": "ordinanza mascherata da avviso"}
+
+    # A new classification by the model is stored but does not override the person.
+    classify_all(db, settings, FakeClient(fake_model), force=True)
+    assert len(db.q("SELECT id FROM extractions")) == 2
+    assert (out / "ORDINANCE" / "avviso.pdf").is_file()
+    assert db.final_records()[0]["doc_type"] == "ORDINANCE"
+
+    # Reopening the review brings back the proposal of the model, waiting for a new decision.
+    db.reopen_review(doc_id, reviewer="mario")
+    file_document(db, settings, doc_id, "OTHER")
+    assert db.get_document(doc_id)["human_reviewed"] == 0 and db.latest_review(doc_id) is None
+    assert (out / "OTHER" / "avviso.pdf").is_file()
+    assert db.final_records() == []
+    assert [r["doc_type"] for r in db.q("SELECT doc_type FROM reviews ORDER BY id")] == ["ORDINANCE", None]
+    assert db.stats()["reviewed"] == 0
+
+
+def test_process_file_waits_for_human_review(env, tmp_path, monkeypatch, capsys):
+    from albo.cli import main
+
+    _, db = env
+    path = make_pdf(tmp_path / "delibera.pdf", DOCS["d1"][2])
+    monkeypatch.setattr("albo.llm.client.create_client", lambda settings: FakeClient(fake_model))
+    monkeypatch.setattr("albo.output.postgres_archive.archive", lambda db, *, doc_id: False)
+    main(["process-file", str(path)])  # no SystemExit: waiting for a review is not an error
+    assert "in attesa di revisione umana" in capsys.readouterr().out
+    db.add_review(db.list_documents()[0]["doc_id"], "DELIBERATION")
+    monkeypatch.setattr("albo.output.postgres_archive.archive", lambda db, *, doc_id: True)
+    main(["process-file", str(path)])
+    assert "confermata dalla revisione umana" in capsys.readouterr().out

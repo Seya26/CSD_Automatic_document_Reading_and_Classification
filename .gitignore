@@ -1,11 +1,20 @@
 .env
 data/*
 !data/.gitkeep
+# Only the empty inbox folder is kept: input files (PDFs, ground truth) may contain personal data.
+!data/input/
+data/input/*
+!data/input/inbox/
+data/input/inbox/*
+!data/input/inbox/.gitkeep
 # Evaluation results: report and metrics only. predictions.csv quotes the documents
 # and may contain personal data, so it stays local.
-!data/eval/
-data/eval/**/predictions.csv
+!data/output/
+data/output/*
+!data/output/eval/
+data/output/eval/**/predictions.csv
 __pycache__/
 *.egg-info/
 .pytest_cache/
 .venv/
+.idea/

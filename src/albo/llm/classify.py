@@ -1,18 +1,22 @@
 """Classification of the document type with the LLM (Gantt task 33)."""
 from __future__ import annotations
 
+import json
 import re
 import sqlite3
 from datetime import datetime, timezone
+from typing import Callable
 
 from pydantic import ValidationError
 
 from ..config import Settings
-from ..db import Database
-from ..pipeline_log import proposal_details
+from ..core.db import Database
+from ..output.filing import file_document
+from ..core.pipeline_log import proposal_details
+from ..ingestion.inbox import pending_inbox_documents
 from ..preprocessing.store import preprocess_document
-from ..schema import EXTRACTION_TOOL, LLMExtraction, OutputRecord, Provenance
-from ..taxonomy import DocType
+from ..core.schema import EXTRACTION_TOOL, LLMExtraction, OutputRecord, Provenance
+from ..core.taxonomy import DocType
 from .client import LLMClient
 from .prompts import PROMPT_VERSION, build_system_prompt, build_user_message, load_fewshot, smart_truncate
 
@@ -116,6 +120,7 @@ def classify_document(db: Database, settings: Settings, client: LLMClient, doc_i
         record=record.model_dump(mode="json"),
         usage=result.usage, latency_ms=result.latency_ms,
     )
+    file_document(db, settings, doc_id, record.doc_type)
     if record.doc_type == DocType.UNCERTAIN:
         db.log(doc_id, "classify", "uncertain", "Categoria incerta: da verificare da parte dell'operatore",
                details={"attempt": attempt})
@@ -126,12 +131,20 @@ def classify_document(db: Database, settings: Settings, client: LLMClient, doc_i
 
 
 def classify_all(db: Database, settings: Settings, client: LLMClient, *, force: bool = False,
-                 limit: int | None = None) -> dict[str, int]:
+                 limit: int | None = None, progress: Callable[[int, int, str], None] | None = None) -> dict[str, int]:
+    """progress(done, total, doc_id) is called before each document, e.g. to update a progress bar."""
     docs = db.documents_to_classify(client.model, PROMPT_VERSION, force=force)
     if limit:
         docs = docs[:limit]
     system_prompt = build_system_prompt(load_fewshot(settings.fewshot_file))
     results = {"classified": 0, "uncertain": 0, "error": 0}
-    for doc in docs:
+    for done, doc in enumerate(docs):
+        if progress:
+            progress(done, len(docs), doc["doc_id"])
         results[classify_document(db, settings, client, doc["doc_id"], system_prompt)] += 1
+    # Files put again in the inbox after their document was already classified.
+    for doc_id in pending_inbox_documents(db):
+        prediction = db.latest_prediction(doc_id)
+        if prediction and prediction["model"] == client.model and prediction["prompt_version"] == PROMPT_VERSION:
+            file_document(db, settings, doc_id, json.loads(prediction["record_json"])["doc_type"])
     return results

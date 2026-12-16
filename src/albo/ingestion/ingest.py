@@ -9,9 +9,10 @@ from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 from ..config import Settings, resolve_raw_pdf
-from ..db import Database
-from ..values import parse_date
+from ..core.db import Database
+from ..core.values import parse_date
 from .adapters import build_adapter
+from .inbox import register_inbox_file
 from .p7m import extract_p7m, is_pdf
 
 
@@ -78,8 +79,9 @@ def ingest_local(db: Database, settings: Settings, folder: Path,
         row = meta.get(pdf.name, {})
         published = row.get("published_at") or None
         try:
-            _, created = ingest_bytes(
-                db, settings, pdf.read_bytes(), municipality=municipality or "", original_name=pdf.name,
+            data = pdf.read_bytes()
+            doc_id, created = ingest_bytes(
+                db, settings, data, municipality=municipality or "", original_name=pdf.name,
                 declared_type=row.get("declared_type") or None,
                 published_at=parse_date(published) or published,
             )
@@ -87,6 +89,7 @@ def ingest_local(db: Database, settings: Settings, folder: Path,
             db.log(None, "ingest", "skipped", f"{pdf.name}: {exc}")
             counts["skipped"] += 1
             continue
+        register_inbox_file(db, settings, pdf, data, doc_id)
         counts["added" if created else "duplicates"] += 1
     return counts
 

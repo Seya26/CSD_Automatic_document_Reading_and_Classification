@@ -4,7 +4,7 @@ import pytest
 
 from albo.config import get_settings
 from albo.llm.client import create_client
-from albo.schema import EXTRACTION_TOOL
+from albo.core.schema import EXTRACTION_TOOL
 
 
 def test_gemini_extraction(monkeypatch):

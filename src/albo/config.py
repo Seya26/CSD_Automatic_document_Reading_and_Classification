@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 from dataclasses import dataclass
 from pathlib import Path, PureWindowsPath
 
@@ -15,6 +16,37 @@ def resolve_raw_pdf(raw_path: str, raw_dir: Path) -> Path:
     if len(parts) >= 3 and parts[-3] == "raw" and ".." not in parts[-2:]:
         return raw_dir.joinpath(*parts[-2:])
     return original
+
+
+def _move_into(old: Path, new: Path) -> bool:
+    """Move a file or folder unless the new one exists; folders are merged entry by entry."""
+    if not old.exists():
+        return False
+    if not new.exists():
+        new.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(old, new)
+        return True
+    if not (old.is_dir() and new.is_dir()):
+        return False
+    moved = False
+    for child in list(old.iterdir()):
+        moved |= _move_into(child, new / child.name)
+    if not any(old.iterdir()):
+        old.rmdir()
+    return moved
+
+
+def move_legacy_layout(settings: "Settings") -> list[str]:
+    """Move the files of the old flat data/ folder to data/work and data/output (once).
+    Paths set through environment variables are left alone."""
+    data = settings.data_dir
+    moves = [(data / "raw", settings.raw_dir), (data / "eval", settings.output_dir / "eval"),
+             (data / "final_records.jsonl", settings.output_dir / "final_records.jsonl")]
+    if settings.classified_dir == settings.output_dir / "classified":
+        moves.append((data / "classified", settings.classified_dir))
+    if settings.db_path == data / "work" / "albo.db":
+        moves += [(data / f"albo.db{suffix}", data / "work" / f"albo.db{suffix}") for suffix in ("", "-wal", "-shm")]
+    return [f"{old.relative_to(data)} -> {new}" for old, new in moves if _move_into(old, new)]
 
 
 def _bool(name: str, default: bool) -> bool:
@@ -40,6 +72,19 @@ class Settings:
     user_agent: str
     llm_provider: str = "ollama"
     gemini_model: str = "gemini-3.5-flash-lite"
+    classified_dir: Path | None = None
+    inbox_dir: Path | None = None
+
+    def __post_init__(self):
+        if self.classified_dir is None:
+            object.__setattr__(self, "classified_dir", self.output_dir / "classified")
+        if self.inbox_dir is None:
+            object.__setattr__(self, "inbox_dir", self.data_dir / "input" / "inbox")
+
+    @property
+    def output_dir(self) -> Path:
+        """Results: category folders, evaluations, final records."""
+        return self.data_dir / "output"
 
     @property
     def classification_model(self) -> str:
@@ -63,9 +108,11 @@ def get_settings() -> Settings:
     config_dir = Path(os.environ.get("ALBO_CONFIG_DIR", "config")).resolve()
     return Settings(
         data_dir=data_dir,
-        db_path=Path(os.environ.get("ALBO_DB_PATH", data_dir / "albo.db")).resolve(),
-        raw_dir=data_dir / "raw",
+        db_path=Path(os.environ.get("ALBO_DB_PATH", data_dir / "work" / "albo.db")).resolve(),
+        raw_dir=data_dir / "work" / "raw",
         config_dir=config_dir,
+        inbox_dir=Path(os.environ.get("ALBO_INBOX_DIR", data_dir / "input" / "inbox")).resolve(),
+        classified_dir=Path(os.environ.get("ALBO_CLASSIFIED_DIR", data_dir / "output" / "classified")).resolve(),
         llm_provider=os.environ.get("ALBO_LLM_PROVIDER", "ollama").strip().lower(),
         gemini_model=os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite"),
         ollama_model=os.environ.get("OLLAMA_MODEL", "qwen3:4b"),

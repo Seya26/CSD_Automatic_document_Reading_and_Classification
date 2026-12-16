@@ -10,7 +10,9 @@ from pathlib import Path, PureWindowsPath
 from typing import Any, Iterator
 
 from .pipeline_log import current_run, format_event
-from .schema import OutputRecord, SCHEMA_VERSION
+from .schema import OutputRecord, Review, SCHEMA_VERSION
+
+REVIEW_TYPES = ("DELIBERATION", "DETERMINATION", "ORDINANCE", "OTHER")  # a person never answers UNCERTAIN
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS documents (
@@ -18,7 +20,8 @@ CREATE TABLE IF NOT EXISTS documents (
     sha256 TEXT NOT NULL UNIQUE,
     municipality TEXT NOT NULL,
     explicit_municipality TEXT,
-    needs_review INTEGER NOT NULL DEFAULT 0,
+    needs_review INTEGER NOT NULL DEFAULT 0,      -- set by the pipeline: UNCERTAIN or failed
+    human_reviewed INTEGER NOT NULL DEFAULT 0,    -- a person confirmed or corrected the category
     declared_type TEXT,
     published_at TEXT,
     raw_path TEXT NOT NULL,
@@ -78,6 +81,25 @@ CREATE TABLE IF NOT EXISTS extractions (
 );
 CREATE INDEX IF NOT EXISTS idx_extractions_doc ON extractions(doc_id, id);
 CREATE INDEX IF NOT EXISTS idx_text_current ON text_versions(doc_id, is_current);
+-- Human review: every proposal of the model is checked by a person, whose decision prevails.
+-- documents.human_reviewed tells whether the current decision is in place, this table keeps the history.
+CREATE TABLE IF NOT EXISTS reviews (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    doc_id        TEXT NOT NULL REFERENCES documents(doc_id),
+    extraction_id INTEGER REFERENCES extractions(id),   -- the proposal the reviewer saw
+    proposed      TEXT,                                 -- category proposed by the model
+    doc_type      TEXT CHECK (doc_type IN ('DELIBERATION','DETERMINATION','ORDINANCE','OTHER')),
+                                                        -- category chosen, NULL = review reopened
+    reviewer      TEXT,
+    note          TEXT,
+    reviewed_at   TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_reviews_doc ON reviews(doc_id, id);
+CREATE TABLE IF NOT EXISTS inbox_files (
+    path    TEXT PRIMARY KEY,                -- file still in the inbox, removed once classified
+    doc_id  TEXT NOT NULL REFERENCES documents(doc_id),
+    sha256  TEXT NOT NULL                    -- hash of the file as imported (PDF or P7M)
+);
 CREATE TABLE IF NOT EXISTS ground_truth (
     doc_id              TEXT PRIMARY KEY REFERENCES documents(doc_id),
     file_code           TEXT NOT NULL,
@@ -143,6 +165,8 @@ class Database:
                                   (row["municipality"], row["doc_id"]))
             if "needs_review" not in columns:
                 c.execute("ALTER TABLE documents ADD COLUMN needs_review INTEGER NOT NULL DEFAULT 0")
+            if "human_reviewed" not in columns:
+                c.execute("ALTER TABLE documents ADD COLUMN human_reviewed INTEGER NOT NULL DEFAULT 0")
 
     @contextmanager
     def conn(self) -> Iterator[sqlite3.Connection]:
@@ -262,13 +286,56 @@ class Database:
         )
 
     def final_records(self) -> list[dict]:
+        """Documents reviewed by a person, with the category they chose (the model's proposal in review)."""
         records = []
         for doc in self.list_documents():
             prediction = self.latest_prediction(doc["doc_id"])
-            if prediction and not doc["needs_review"]:
-                record = OutputRecord.model_validate_json(prediction["record_json"])
-                records.append(record.model_copy(update={"schema_version": SCHEMA_VERSION}).model_dump(mode="json"))
+            review = self.latest_review(doc["doc_id"])
+            if prediction and review:
+                record = json.loads(prediction["record_json"]) | {
+                    "schema_version": SCHEMA_VERSION, "doc_type": review["doc_type"],
+                    "review": Review(proposed_doc_type=review["proposed"], reviewer=review["reviewer"],
+                                     reviewed_at=review["reviewed_at"], note=review["note"]),
+                }
+                records.append(OutputRecord.model_validate(record).model_dump(mode="json"))
         return records
+
+    # ---- human review ----------------------------------------------
+    def add_review(self, doc_id: str, doc_type: str, *, reviewer: str | None = None,
+                   note: str | None = None) -> int:
+        """Record the category chosen by a person for the document's current proposal."""
+        if doc_type not in REVIEW_TYPES:
+            raise ValueError(f"Categoria non valida per la revisione: {doc_type}")
+        prediction = self.latest_prediction(doc_id)
+        proposed = json.loads(prediction["record_json"])["doc_type"] if prediction else None
+        with self.conn() as conn:
+            if conn.execute("SELECT 1 FROM documents WHERE doc_id=?", (doc_id,)).fetchone() is None:
+                raise KeyError(doc_id)
+            review_id = conn.execute(
+                "INSERT INTO reviews (doc_id, extraction_id, proposed, doc_type, reviewer, note, reviewed_at)"
+                " VALUES (?,?,?,?,?,?,?)",
+                (doc_id, prediction["id"] if prediction else None, proposed, doc_type,
+                 (reviewer or "").strip() or None, (note or "").strip() or None, now()),
+            ).lastrowid
+            conn.execute("UPDATE documents SET human_reviewed=1 WHERE doc_id=?", (doc_id,))
+        outcome = "confirmed" if doc_type == proposed else "corrected"
+        self.log(doc_id, "review", outcome, f"Categoria {doc_type}" + (f" (proposta AI {proposed})" if
+                 outcome == "corrected" else "") + (f" | {reviewer}" if reviewer else ""))
+        return review_id
+
+    def reopen_review(self, doc_id: str, *, reviewer: str | None = None) -> None:
+        """Undo the decision: the document goes back to the model's proposal, to be reviewed again."""
+        with self.conn() as conn:
+            conn.execute("INSERT INTO reviews (doc_id, reviewer, reviewed_at) VALUES (?,?,?)",
+                         (doc_id, (reviewer or "").strip() or None, now()))
+            conn.execute("UPDATE documents SET human_reviewed=0 WHERE doc_id=?", (doc_id,))
+        self.log(doc_id, "review", "reopened", "Revisione riaperta" + (f" | {reviewer}" if reviewer else ""))
+
+    def latest_review(self, doc_id: str) -> sqlite3.Row | None:
+        """The decision in force, or None if the document is waiting for a review."""
+        return self.one(
+            "SELECT r.* FROM reviews r JOIN documents d ON d.doc_id=r.doc_id AND d.human_reviewed=1"
+            " WHERE r.doc_id=? AND r.doc_type IS NOT NULL ORDER BY r.id DESC LIMIT 1", (doc_id,))
 
     def documents_to_classify(self, model: str, prompt_version: str, force: bool = False) -> list[sqlite3.Row]:
         """Documents without a saved prediction for their current text, model and prompt.
@@ -293,4 +360,5 @@ class Database:
             "documents": n("SELECT COUNT(*) FROM documents"),
             "with_text": n("SELECT COUNT(DISTINCT doc_id) FROM text_versions"),
             "predicted": n("SELECT COUNT(DISTINCT doc_id) FROM extractions"),
+            "reviewed": n("SELECT COUNT(*) FROM documents WHERE human_reviewed=1"),
         }

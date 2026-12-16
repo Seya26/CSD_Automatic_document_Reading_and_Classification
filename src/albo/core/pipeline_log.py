@@ -8,11 +8,12 @@ from uuid import uuid4
 
 current_run = ContextVar("pipeline_run", default=None)
 STAGES = {"ingest": "1/4 Acquisizione", "preprocess": "2/4 Lettura PDF",
-          "classify": "3/4 Analisi AI", "archive": "4/4 Archivio"}
+          "classify": "3/4 Analisi AI", "archive": "4/4 Archivio", "review": "Revisione umana"}
 STATUSES = {"started": "Inizio", "ok": "Completato", "completed": "Completato",
             "cached": "Già disponibile", "unchanged": "Già disponibile", "expanded": "Passaggio al testo completo",
             "proposal": "Risposta AI", "classified": "Classificazione completata",
-            "uncertain": "Categoria incerta, da verificare", "extracted": "Estrazione completata", "warning": "Attenzione",
+            "uncertain": "Categoria incerta, da verificare", "filed": "Copiato nella cartella", "released": "Tolto dall'inbox",
+            "confirmed": "Categoria confermata", "corrected": "Categoria corretta", "reopened": "Riaperta", "extracted": "Estrazione completata", "warning": "Attenzione",
             "error": "Errore", "skipped": "Saltato", "revalidated": "Riverificato"}
 
 

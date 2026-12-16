@@ -5,7 +5,7 @@ import pymupdf
 import pytest
 
 from albo.config import get_settings
-from albo.db import Database
+from albo.core.db import Database
 from albo.llm.client import LLMResult
 
 

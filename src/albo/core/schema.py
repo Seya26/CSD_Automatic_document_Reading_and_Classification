@@ -5,7 +5,7 @@ from pydantic import BaseModel, Field
 
 from .taxonomy import DocType
 
-SCHEMA_VERSION = "3.0"
+SCHEMA_VERSION = "3.1"
 
 
 class LLMExtraction(BaseModel):
@@ -24,12 +24,23 @@ class Provenance(BaseModel):
     created_at: str | None = None
 
 
+class Review(BaseModel):
+    """The decision of the person who checked the document: it always prevails over the model."""
+
+    proposed_doc_type: DocType | None = None   # what the model proposed when the person decided
+    reviewer: str | None = None
+    reviewed_at: str | None = None
+    note: str | None = None
+
+
 class OutputRecord(LLMExtraction):
-    """Final JSON record stored for each document."""
+    """Final JSON record stored for each document. In the final records doc_type is the
+    category chosen by the reviewer; the model's proposal is in review.proposed_doc_type."""
 
     schema_version: str = SCHEMA_VERSION
     doc_id: str
     provenance: Provenance = Field(default_factory=Provenance)
+    review: Review | None = None
 
 
 EXTRACTION_TOOL = {

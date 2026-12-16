@@ -8,12 +8,12 @@ from pathlib import Path
 from uuid import uuid4
 
 from ..config import Settings
-from ..db import Database, now
+from ..core.db import Database, now
 from ..ingestion.ingest import ingest_bytes
 from ..llm.classify import classify_document, pages_read, quote_check, sent_text
 from ..llm.client import LLMClient
 from ..llm.prompts import PROMPT_VERSION, build_system_prompt, load_fewshot
-from ..pipeline_log import current_run
+from ..core.pipeline_log import current_run
 from ..preprocessing.store import preprocess_document
 from .ground_truth import GoldRow, index_files, read_ground_truth
 from .metrics import NO_RESPONSE, classification_metrics, runtime_metrics
@@ -104,7 +104,7 @@ def _evaluate_document(db: Database, settings: Settings, client: LLMClient, doc_
 
 
 def default_out_dir(settings: Settings, model: str) -> Path:
-    return settings.data_dir / "eval" / f"{datetime.now():%Y%m%d-%H%M%S}_{re.sub(r'[^\w.-]+', '-', model)}"
+    return settings.output_dir / "eval" / f"{datetime.now():%Y%m%d-%H%M%S}_{re.sub(r'[^\w.-]+', '-', model)}"
 
 
 def run_evaluation(db: Database, settings: Settings, folder: Path, gold_path: Path, *, client: LLMClient,

@@ -3,11 +3,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+from typing import Callable
 
 import pymupdf
 
 from ..config import Settings, resolve_raw_pdf
-from ..db import Database
+from ..core.db import Database
 from .extract import extract_page
 from .normalize import NORMALIZER_VERSION, normalize_text
 from .pseudonymise import pseudonymise
@@ -89,8 +90,13 @@ def preprocess_document(db: Database, settings: Settings, doc_id: str, *, full: 
     return "new"
 
 
-def preprocess_all(db: Database, settings: Settings, force: bool = False) -> dict[str, int]:
+def preprocess_all(db: Database, settings: Settings, force: bool = False,
+                   progress: Callable[[int, int, str], None] | None = None) -> dict[str, int]:
+    """progress(done, total, doc_id) is called before each document."""
     results = {"new": 0, "unchanged": 0, "error": 0}
-    for doc in db.documents_to_preprocess(force=force):
+    docs = db.documents_to_preprocess(force=force)
+    for done, doc in enumerate(docs):
+        if progress:
+            progress(done, len(docs), doc["doc_id"])
         results[preprocess_document(db, settings, doc["doc_id"], refresh=force)] += 1
     return results
