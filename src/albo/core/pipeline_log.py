@@ -12,7 +12,7 @@ STAGES = {"ingest": "1/4 Acquisizione", "preprocess": "2/4 Lettura PDF",
 STATUSES = {"started": "Inizio", "ok": "Completato", "completed": "Completato",
             "cached": "Già disponibile", "unchanged": "Già disponibile", "expanded": "Passaggio al testo completo",
             "proposal": "Risposta AI", "classified": "Classificazione completata",
-            "uncertain": "Categoria incerta, da verificare", "filed": "Copiato nella cartella", "released": "Tolto dall'inbox",
+            "filed": "Copiato nella cartella", "released": "Tolto dall'inbox",
             "confirmed": "Categoria confermata", "corrected": "Categoria corretta", "reopened": "Riaperta", "extracted": "Estrazione completata", "warning": "Attenzione",
             "error": "Errore", "skipped": "Saltato", "revalidated": "Riverificato"}
 

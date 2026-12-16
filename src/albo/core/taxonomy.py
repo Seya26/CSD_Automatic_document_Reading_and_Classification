@@ -9,7 +9,6 @@ class DocType(str, Enum):
     DETERMINATION = "DETERMINATION"
     ORDINANCE = "ORDINANCE"
     OTHER = "OTHER"
-    UNCERTAIN = "UNCERTAIN"
 
 
 # Keywords found in the type label declared by the notice board.

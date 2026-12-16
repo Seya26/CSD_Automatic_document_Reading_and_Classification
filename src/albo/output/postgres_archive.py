@@ -74,7 +74,7 @@ def publish(conn, file_id, prediction, explicit_municipality=None):
     """Link the archived file to a document holding only its category (and the issuer set by hand)."""
     record = json.loads(prediction["record_json"])
     if record["doc_type"] not in TYPES:
-        return "categoria incerta" if record["doc_type"] == "UNCERTAIN" else "categoria fuori archivio"
+        return "categoria fuori archivio"
     category = TYPES[record["doc_type"]]
     # Serialize the lookup and insertion across simultaneous exports.
     conn.execute("LOCK TABLE documenti IN SHARE ROW EXCLUSIVE MODE")
@@ -221,8 +221,8 @@ def archive(db: Database, check: bool = False, *, doc_id: str | None = None) -> 
                     pdf_status = "PDF presente" if present else "PDF acquisito"
                     if envelope_count:
                         pdf_status += f", buste firmate conservate: {envelope_count}"
-                    # Only the category chosen by a person is published. Until then (and for UNCERTAIN
-                    # or failed classifications) the file is archived and stays to be reviewed.
+                    # Only the category chosen by a person is published. Until then (and for failed
+                    # classifications) the file is archived and stays to be reviewed.
                     if review:
                         decision = {"record_json": json.dumps({"doc_type": review["doc_type"]})}
                         outcome = publish(conn, file_id, decision, doc["explicit_municipality"])

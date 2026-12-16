@@ -49,9 +49,20 @@ def test_ground_truth_comma_and_split(tmp_path):
     assert [(r.file_code, r.doc_type, r.split) for r in rows] == [("A", "DELIBERATION", "dev"), ("B", "OTHER", "test")]
 
 
+def test_ground_truth_current_spreadsheet_columns(tmp_path):
+    gold = write_gold(tmp_path / "gt.csv", "\n".join([
+        "id,comune,file,file_originale,document_type,etichetta_originale,issuing_authority,act_number",
+        "CM_0001,Camerino,CM_0001.pdf,camerino\\delibere\\x.pdf,delibera,Delibera,Giunta,93",
+        "PS_0002,Pesaro,PS_0002.pdf,allegati\\det.pdf,determinazione,Determina,,",
+        "PS_0003,Pesaro,PS_0003.pdf,,altro,,,",
+    ]))
+    rows = read_ground_truth(gold)
+    assert [(r.file_code, r.doc_type, r.source_municipality) for r in rows] == [
+        ("CM_0001", "DELIBERATION", "Camerino"), ("PS_0002", "DETERMINATION", "Pesaro"), ("PS_0003", "OTHER", "Pesaro")]
+
+
 @pytest.mark.parametrize("label, message", [
-    ("circolare", "Riga 3: doc_type sconosciuto 'circolare'"),
-    ("UNCERTAIN", "Riga 3: UNCERTAIN non è ammessa"),
+    ("circolare", "Riga 3: categoria sconosciuta 'circolare'"),
 ])
 def test_ground_truth_rejects_unknown_labels(tmp_path, label, message):
     gold = write_gold(tmp_path / "gt.csv", f"file_code;doc_type\nA;delibera\nB;{label}\n")
@@ -62,7 +73,7 @@ def test_ground_truth_rejects_unknown_labels(tmp_path, label, message):
 def test_ground_truth_requires_columns(tmp_path):
     with pytest.raises(GroundTruthError, match="doc_type"):
         read_ground_truth(write_gold(tmp_path / "gt.csv", "file_code;tipo\nA;delibera\n"))
-    with pytest.raises(GroundTruthError, match="Riga 2: doc_type mancante"):
+    with pytest.raises(GroundTruthError, match=r"Riga 2: categoria \(document_type\) mancante"):
         read_ground_truth(write_gold(tmp_path / "gt.csv", "file_code;doc_type\nA;\n"))
 
 
@@ -80,22 +91,23 @@ def test_file_code_matches_name_without_extension(tmp_path):
 
 def test_metrics_on_handmade_matrix():
     gold = ["DELIBERATION"] * 3 + ["DETERMINATION"] * 2 + ["ORDINANCE", "OTHER"]
-    predicted = ["DELIBERATION", "DELIBERATION", "DETERMINATION", "DETERMINATION", "UNCERTAIN",
+    predicted = ["DELIBERATION", "DELIBERATION", "DETERMINATION", "DETERMINATION", "OTHER",
                  "NO_RESPONSE", "OTHER"]
     m = classification_metrics(gold, predicted)
-    assert (m["n"], m["correct"], m["decided"]) == (7, 4, 5)
+    assert (m["n"], m["correct"], m["decided"]) == (7, 4, 6)
     assert m["accuracy"] == pytest.approx(4 / 7)
-    assert m["coverage"] == pytest.approx(5 / 7)
-    assert m["accuracy_on_decided"] == pytest.approx(4 / 5)
-    assert (m["uncertain"], m["no_response"]) == (1, 1)
+    assert m["coverage"] == pytest.approx(6 / 7)
+    assert m["accuracy_on_decided"] == pytest.approx(4 / 6)
+    assert m["no_response"] == 1
     deliberation = m["per_class"]["DELIBERATION"]
     assert (deliberation["precision"], deliberation["recall"], deliberation["f1"]) == pytest.approx((1, 2 / 3, 0.8))
     assert m["per_class"]["DETERMINATION"]["f1"] == pytest.approx(0.5)
     assert m["per_class"]["ORDINANCE"]["f1"] == 0
-    assert m["macro_f1"] == pytest.approx((0.8 + 0.5 + 0 + 1) / 4)
+    assert m["per_class"]["OTHER"]["f1"] == pytest.approx(2 / 3)
+    assert m["macro_f1"] == pytest.approx((0.8 + 0.5 + 0 + 2 / 3) / 4)
     assert m["confusion"]["DELIBERATION"] == {"DELIBERATION": 2, "DETERMINATION": 1, "ORDINANCE": 0, "OTHER": 0,
-                                              "UNCERTAIN": 0, "NO_RESPONSE": 0}
-    assert m["confusion"]["DETERMINATION"]["UNCERTAIN"] == 1
+                                              "NO_RESPONSE": 0}
+    assert m["confusion"]["DETERMINATION"]["OTHER"] == 1
     assert m["confusion"]["ORDINANCE"]["NO_RESPONSE"] == 1
 
 
@@ -106,7 +118,7 @@ def test_new_database_has_evaluation_tables(tmp_path):
     assert "predictions" not in tables
     with pytest.raises(sqlite3.IntegrityError):
         db.run("INSERT INTO ground_truth (doc_id, file_code, filename, doc_type, labelled_at)"
-               " VALUES ('x', 'A', 'a.pdf', 'UNCERTAIN', 'now')")
+               " VALUES ('x', 'A', 'a.pdf', 'CIRCOLARE', 'now')")
     Database(tmp_path / "nuovo.db")  # opening again keeps working
 
 
@@ -125,7 +137,7 @@ def model(user):
     if "DETERMINAZIONE" in user:
         return {"doc_type": "DETERMINATION", "type_evidence": "DETERMINA DIRIGENZIALE", "type_confidence": 0.8}
     if "ILLEGGIBILE" in user:
-        return {"doc_type": "UNCERTAIN", "type_evidence": None, "type_confidence": 0.2}
+        return {"doc_type": "OTHER", "type_evidence": None, "type_confidence": 0.2}
     return {"doc_type": "ALTRO"}  # malformed
 
 
@@ -161,16 +173,16 @@ def test_run_evaluation_end_to_end(env, tmp_path, monkeypatch):
     summary = run_evaluation(db, settings, folder, gold, out=out, client=FakeClient(respond))
     assert len(calls) == 4
     pipeline = summary["pipeline"]
-    assert (pipeline["n"], pipeline["correct"], pipeline["uncertain"], pipeline["no_response"]) == (4, 2, 1, 1)
+    assert (pipeline["n"], pipeline["correct"], pipeline["no_response"]) == (4, 2, 1)
     assert "baseline" not in summary
     assert len(summary["problems"]) == 2
     assert any("PES-2026-008: nessun file" in p for p in summary["problems"])
     assert any("PES-2026-009: più file" in p for p in summary["problems"])
 
     results = {row["predicted"]: row for row in db.q("SELECT * FROM eval_results")}
-    assert set(results) == {"DELIBERATION", "DETERMINATION", "UNCERTAIN", "NO_RESPONSE"}
+    assert set(results) == {"DELIBERATION", "DETERMINATION", "OTHER", "NO_RESPONSE"}
     assert results["NO_RESPONSE"]["extraction_id"] is None
-    assert results["UNCERTAIN"]["extraction_id"] is not None
+    assert results["OTHER"]["extraction_id"] is not None
     assert {row["file_code"]: row["source_municipality"] for row in db.q("SELECT * FROM ground_truth")}[
         "PES-2026-001"] == "Pesaro"
 
@@ -186,9 +198,9 @@ def test_run_evaluation_end_to_end(env, tmp_path, monkeypatch):
     metrics = json.loads((out / "metrics.json").read_text(encoding="utf-8"))
     assert metrics["runtime"]["input_tokens"] == 40 and metrics["runtime"]["latency_ms_median"] == 3
     report = (out / "report.md").read_text(encoding="utf-8")
-    assert "aseline" not in report and "| ORDINANCE | 0 | 0 | 0 | 0 | 1 | 0 |" in report
+    assert "aseline" not in report and "| ORDINANCE | 0 | 0 | 0 | 1 | 0 |" in report
 
-    # Second run: saved predictions (UNCERTAIN included) are reused; NO_RESPONSE is asked again.
+    # Second run: saved predictions are reused, NO_RESPONSE is asked again.
     calls.clear()
     second = run_evaluation(db, settings, folder, gold, out=tmp_path / "out2", client=FakeClient(respond))
     assert len(calls) == 1 and second["runtime"]["reused_predictions"] == 3

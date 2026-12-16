@@ -1,0 +1,102 @@
+{
+  "run": {
+    "run_id": "c598c79834364348867cfeb24d9853e8",
+    "started_at": "2026-12-16T13:23:01+00:00",
+    "provider": "ollama",
+    "model": "qwen3:4b",
+    "prompt_version": "cls-v1",
+    "split": null,
+    "gold_file": "ground_truth.csv",
+    "folder": "data\\input\\eval_pdf",
+    "force": false
+  },
+  "pipeline": {
+    "n": 555,
+    "correct": 530,
+    "accuracy": 0.954954954954955,
+    "decided": 543,
+    "coverage": 0.9783783783783784,
+    "accuracy_on_decided": 0.9760589318600368,
+    "uncertain": 0,
+    "uncertain_rate": 0.0,
+    "no_response": 12,
+    "no_response_rate": 0.021621621621621623,
+    "per_class": {
+      "DELIBERATION": {
+        "precision": 1.0,
+        "recall": 1.0,
+        "f1": 1.0,
+        "support": 124,
+        "predicted": 124
+      },
+      "DETERMINATION": {
+        "precision": 0.9950248756218906,
+        "recall": 1.0,
+        "f1": 0.9975062344139651,
+        "support": 200,
+        "predicted": 201
+      },
+      "ORDINANCE": {
+        "precision": 0.9381443298969072,
+        "recall": 1.0,
+        "f1": 0.9680851063829787,
+        "support": 182,
+        "predicted": 194
+      },
+      "OTHER": {
+        "precision": 1.0,
+        "recall": 0.4897959183673469,
+        "f1": 0.6575342465753424,
+        "support": 49,
+        "predicted": 24
+      }
+    },
+    "macro_f1": 0.9057813968430716,
+    "confusion": {
+      "DELIBERATION": {
+        "DELIBERATION": 124,
+        "DETERMINATION": 0,
+        "ORDINANCE": 0,
+        "OTHER": 0,
+        "UNCERTAIN": 0,
+        "NO_RESPONSE": 0
+      },
+      "DETERMINATION": {
+        "DELIBERATION": 0,
+        "DETERMINATION": 200,
+        "ORDINANCE": 0,
+        "OTHER": 0,
+        "UNCERTAIN": 0,
+        "NO_RESPONSE": 0
+      },
+      "ORDINANCE": {
+        "DELIBERATION": 0,
+        "DETERMINATION": 0,
+        "ORDINANCE": 182,
+        "OTHER": 0,
+        "UNCERTAIN": 0,
+        "NO_RESPONSE": 0
+      },
+      "OTHER": {
+        "DELIBERATION": 0,
+        "DETERMINATION": 1,
+        "ORDINANCE": 12,
+        "OTHER": 24,
+        "UNCERTAIN": 0,
+        "NO_RESPONSE": 12
+      }
+    }
+  },
+  "runtime": {
+    "latency_ms_mean": 1231.3093922651933,
+    "latency_ms_median": 1068,
+    "expanded_to_full_text": 0,
+    "reused_predictions": 0,
+    "input_tokens": 828176,
+    "output_tokens": 45723
+  },
+  "problems": [
+    "Riga 83: PS_0082.pdf ha lo stesso contenuto di PS_0053, riga ignorata",
+    "Riga 134: PS_0133.pdf ha lo stesso contenuto di PS_0053, riga ignorata"
+  ]
+}

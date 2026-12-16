@@ -5,15 +5,15 @@ import statistics
 
 from .ground_truth import LABELS
 
-UNCERTAIN, NO_RESPONSE = "UNCERTAIN", "NO_RESPONSE"
-COLUMNS = (*LABELS, UNCERTAIN, NO_RESPONSE)
+NO_RESPONSE = "NO_RESPONSE"
+COLUMNS = (*LABELS, NO_RESPONSE)
 
 def _ratio(num: int, den: int) -> float | None:
     return num / den if den else None
 
 
 def classification_metrics(gold: list[str], predicted: list[str]) -> dict:
-    """UNCERTAIN and NO_RESPONSE count as errors. Precision and recall are 0 when undefined (0/0)."""
+    """NO_RESPONSE counts as an error. Precision and recall are 0 when undefined (0/0)."""
     n = len(gold)
     correct = sum(g == p for g, p in zip(gold, predicted))
     decided = sum(p in LABELS for p in predicted)
@@ -40,8 +40,6 @@ def classification_metrics(gold: list[str], predicted: list[str]) -> dict:
         "decided": decided,
         "coverage": _ratio(decided, n),
         "accuracy_on_decided": _ratio(decided_correct, decided),
-        "uncertain": predicted.count(UNCERTAIN),
-        "uncertain_rate": _ratio(predicted.count(UNCERTAIN), n),
         "no_response": predicted.count(NO_RESPONSE),
         "no_response_rate": _ratio(predicted.count(NO_RESPONSE), n),
         "per_class": per_class,

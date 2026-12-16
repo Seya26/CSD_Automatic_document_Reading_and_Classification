@@ -12,7 +12,7 @@ from typing import Any, Iterator
 from .pipeline_log import current_run, format_event
 from .schema import OutputRecord, Review, SCHEMA_VERSION
 
-REVIEW_TYPES = ("DELIBERATION", "DETERMINATION", "ORDINANCE", "OTHER")  # a person never answers UNCERTAIN
+REVIEW_TYPES = ("DELIBERATION", "DETERMINATION", "ORDINANCE", "OTHER")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS documents (
@@ -20,7 +20,7 @@ CREATE TABLE IF NOT EXISTS documents (
     sha256 TEXT NOT NULL UNIQUE,
     municipality TEXT NOT NULL,
     explicit_municipality TEXT,
-    needs_review INTEGER NOT NULL DEFAULT 0,      -- set by the pipeline: UNCERTAIN or failed
+    needs_review INTEGER NOT NULL DEFAULT 0,      -- set by the pipeline: failed
     human_reviewed INTEGER NOT NULL DEFAULT 0,    -- a person confirmed or corrected the category
     declared_type TEXT,
     published_at TEXT,
@@ -119,7 +119,7 @@ CREATE TABLE IF NOT EXISTS eval_results (
     doc_id         TEXT NOT NULL REFERENCES ground_truth(doc_id),
     extraction_id  INTEGER REFERENCES extractions(id),   -- NULL = nessuna risposta salvata
     gold           TEXT NOT NULL,
-    predicted      TEXT NOT NULL,                        -- categoria, 'UNCERTAIN' o 'NO_RESPONSE'
+    predicted      TEXT NOT NULL,                        -- categoria o 'NO_RESPONSE'
     PRIMARY KEY (run_id, doc_id)
 );
 """
@@ -260,8 +260,7 @@ class Database:
                 "INSERT INTO processing_log (doc_id, stage, status, message, created_at, run_id, details_json) VALUES (?,?,?,?,?,?,?)",
                 (doc_id, stage, status, message, timestamp, current_run.get(), dumps(details) if details else None),
             )
-            # An UNCERTAIN category is saved but stays to be checked by an operator.
-            if (stage in ("preprocess", "classify") and status == "error") or (stage, status) == ("classify", "uncertain"):
+            if stage in ("preprocess", "classify") and status == "error":
                 conn.execute("UPDATE documents SET needs_review=1 WHERE doc_id=?", (doc_id,))
             elif stage == "classify" and status == "classified":
                 conn.execute("UPDATE documents SET needs_review=0 WHERE doc_id=?", (doc_id,))
@@ -338,8 +337,7 @@ class Database:
             " WHERE r.doc_id=? AND r.doc_type IS NOT NULL ORDER BY r.id DESC LIMIT 1", (doc_id,))
 
     def documents_to_classify(self, model: str, prompt_version: str, force: bool = False) -> list[sqlite3.Row]:
-        """Documents without a saved prediction for their current text, model and prompt.
-        An UNCERTAIN prediction counts as saved: it is repeated only with force."""
+        """Documents without a saved prediction for their current text, model and prompt."""
         if force:
             return self.q(
                 "SELECT d.* FROM documents d JOIN text_versions t ON t.doc_id = d.doc_id AND t.is_current = 1"

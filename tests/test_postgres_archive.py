@@ -126,7 +126,7 @@ def test_publish_already_linked_file():
         assert not any(call[0].startswith(("INSERT", "UPDATE")) for call in _sql(conn))
 
 
-def test_publish_leaves_uncertain_unlinked():
+def test_publish_leaves_unknown_category_unlinked():
     conn = _mock_conn()
-    assert publish(conn, 1, {"record_json": json.dumps({"doc_type": "UNCERTAIN"})}) == "categoria incerta"
+    assert publish(conn, 1, {"record_json": json.dumps({"doc_type": "CIRCOLARE"})}) == "categoria fuori archivio"
     assert _sql(conn) == []

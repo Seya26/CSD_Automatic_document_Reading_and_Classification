@@ -187,7 +187,7 @@ def _print_summary(summary: dict, out: Path) -> None:
     print(f"  Accuracy (tutti)        {_pct(pipeline['accuracy'])}  ({pipeline['correct']}/{pipeline['n']})")
     print(f"  Macro-F1                {_pct(pipeline['macro_f1'])}")
     print(f"  Copertura               {_pct(pipeline['coverage'])}  (accuracy sui decisi {_pct(pipeline['accuracy_on_decided'])})")
-    print(f"  UNCERTAIN / NO_RESPONSE {pipeline['uncertain']} / {pipeline['no_response']}")
+    print(f"  NO_RESPONSE             {pipeline['no_response']}")
     print(f"  Riletti per intero      {runtime['expanded_to_full_text']}")
     if runtime["latency_ms_mean"] is not None:
         print(f"  Latenza media/mediana   {runtime['latency_ms_mean']:.0f} / {runtime['latency_ms_median']:.0f} ms")

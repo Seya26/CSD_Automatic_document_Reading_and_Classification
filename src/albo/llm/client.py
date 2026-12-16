@@ -61,7 +61,8 @@ class OllamaClient:
         if not isinstance(content, str) or not content:
             raise ValueError("Ollama returned no message content")
         try:
-            data = json.loads(content)
+            # Re-encoding drops half emoji ('\\ud83c') that the model may write and UTF-8 cannot store.
+            data = json.loads(json.dumps(json.loads(content), ensure_ascii=False).encode("utf-8", "ignore"))
         except json.JSONDecodeError as exc:
             raise ValueError("Ollama returned invalid JSON") from exc
         if not isinstance(data, dict):

@@ -37,7 +37,6 @@ def _metrics_section(title: str, metrics: dict) -> list[str]:
              f"| Copertura (documenti decisi) | {_pct(metrics['coverage'])} ({metrics['decided']}/{metrics['n']}) |",
              f"| Accuracy sui decisi | {_pct(metrics['accuracy_on_decided'])} |",
              f"| Macro-F1 | {_pct(metrics['macro_f1'])} |",
-             f"| UNCERTAIN | {metrics['uncertain']} ({_pct(metrics['uncertain_rate'])}) |",
              f"| NO_RESPONSE | {metrics['no_response']} ({_pct(metrics['no_response_rate'])}) |",
              "", "| Categoria | Precision | Recall | F1 | Documenti veri | Previsti |", "|---|---|---|---|---|---|"]
     for label in LABELS:

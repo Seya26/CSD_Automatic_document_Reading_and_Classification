@@ -183,7 +183,7 @@ def main(argv: list[str] | None = None) -> None:
 
     p = sub.add_parser("evaluate", help="compare the classification with a labelled CSV")
     p.add_argument("--dir", required=True, help="folder with the PDF/P7M files named after file_code")
-    p.add_argument("--gold", required=True, help="ground truth CSV (file_code, doc_type, ...)")
+    p.add_argument("--gold", required=True, help="ground truth CSV (file, document_type, ...)")
     p.add_argument("--split", choices=("dev", "test"), help="evaluate only the rows of this split")
     p.add_argument("--out", help="output folder (default data/output/eval/<date-time>_<model>)")
     p.add_argument("--force", action="store_true", help="classify again even if a prediction already exists")

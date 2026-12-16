@@ -14,7 +14,6 @@ modello linguistico (Ollama in locale oppure Gemini), ne indica la **categoria**
 | `DETERMINATION` | determinazione (determina) di un dirigente |
 | `ORDINANCE` | ordinanza del Sindaco o di un dirigente |
 | `OTHER` | qualsiasi altro documento (avvisi, bandi, concorsi, pubblicazioni, ...) |
-| `UNCERTAIN` | il modello non riesce a decidere: il documento va verificato da un operatore |
 
 Per ogni documento il modello restituisce tre valori: la categoria (`doc_type`),
 una frase copiata parola per parola dal documento che la giustifica
@@ -29,9 +28,9 @@ una frase copiata parola per parola dal documento che la giustifica
    persona no. Per i PDF di almeno tre pagine si leggono prima solo la prima e
    l'ultima pagina.
 3. **Classificazione**:
-   - se sulla prima e ultima pagina il modello risponde `UNCERTAIN` o dà una
-     risposta non valida, la pipeline rilegge il documento per intero;
-   - sul testo completo ogni risposta valida viene salvata, `UNCERTAIN` compreso;
+   - se sulla prima e ultima pagina il modello dà una risposta non valida, la
+     pipeline rilegge il documento per intero;
+   - ogni risposta valida viene salvata;
    - la pipeline controlla se la frase citata compare davvero nel testo
      (`trovata`, `non trovata`, `assente`): l'esito va nel log e non blocca il
      salvataggio.
@@ -45,7 +44,6 @@ una frase copiata parola per parola dal documento che la giustifica
      viene spostato se la persona corregge), `export-final` e PostgreSQL.
    - Se il modello riclassifica un documento già revisionato, la nuova proposta
      viene salvata ma non cambia la decisione.
-   - Una persona sceglie sempre una delle quattro categorie, mai `UNCERTAIN`.
 5. **Archivio PostgreSQL** (solo con `process-file` e `archive-postgres`): il PDF
    va in `file_originali`; dopo la revisione umana viene creata una riga in
    `documenti` con la categoria scelta (`delibera`, `determinazione`,
@@ -60,7 +58,7 @@ una frase copiata parola per parola dal documento che la giustifica
 |---|---|---|
 | `data/input/inbox/` | i documenti nuovi da classificare: si svuota da sola | no |
 | `data/input/eval_pdf/` | i PDF/P7M della valutazione (non vengono mai tolti) | no |
-| `data/input/Ground_truth_documenti_comunali.csv` | le categorie corrette (contiene nomi di privati) | no |
+| `data/input/ground_truth.csv` | le categorie corrette (contiene nomi di privati) | no |
 | `data/work/albo.db` | database SQLite: documenti, testi, classificazioni, log | no |
 | `data/work/raw/` | copie interne dei PDF acquisiti | no |
 | `data/output/classified/<CATEGORIA>/` | i PDF classificati, divisi per categoria | no |
@@ -146,7 +144,7 @@ Se una variabile è impostata in PowerShell, vale quella e non `.env`.
 | `GEMINI_API_KEY` | chiave di Gemini (solo nel `.env`, mai in git) | — |
 
 Il modello in uso compare nel log di ogni classificazione, ad esempio
-`ollama / qwen3:4b | Prompt cls-v1`.
+`ollama / qwen3:4b | Prompt cls-v2`.
 
 ## 1. Classificare
 
@@ -159,15 +157,14 @@ Il modello in uso compare nel log di ogni classificazione, ad esempio
 ```
 
 Alla fine `classify` stampa un riepilogo come
-`{'classified': 18, 'uncertain': 1, 'error': 1}`:
+`{'classified': 19, 'error': 1}`:
 
-- `classified`: categoria decisa;
-- `uncertain`: salvato come `UNCERTAIN`, da verificare da un operatore;
+- `classified`: categoria proposta, in attesa di revisione umana;
 - `error`: nessuna risposta valida; il documento viene ritentato al prossimo `classify`.
 
 Dopo la classificazione ogni PDF viene copiato nella cartella della sua categoria,
 `data/output/classified/<CATEGORIA>/` (`DELIBERATION`, `DETERMINATION`, `ORDINANCE`,
-`OTHER`, `UNCERTAIN`), con il nome del file originale (`.p7m` diventa `.pdf`). Se
+`OTHER`), con il nome del file originale (`.p7m` diventa `.pdf`). Se
 il documento viene riclassificato in un'altra categoria, la copia vecchia viene
 rimossa. La cartella si cambia con `ALBO_CLASSIFIED_DIR`.
 
@@ -179,8 +176,8 @@ rimossa. La cartella si cambia con `ALBO_CLASSIFIED_DIR`.
 .\.venv\Scripts\python.exe -m albo classify
 ```
 
-Quando un documento è stato copiato nella cartella della sua categoria (anche
-`UNCERTAIN`), il file viene tolto dall'inbox. I file in errore (non leggibili,
+Quando un documento è stato copiato nella cartella della sua categoria, il file
+viene tolto dall'inbox. I file in errore (non leggibili,
 senza testo, senza una risposta valida dal modello) restano lì e vengono ritentati
 alla prossima esecuzione. Un file rimesso nell'inbox dopo essere già stato
 classificato viene tolto senza richiamare il modello. Il file viene tolto solo se
@@ -198,7 +195,7 @@ Si apre `http://localhost:8501`:
 - la pagina principale mostra i file dell'inbox con il loro stato, e il pulsante
   **Classifica tutti** esegue acquisizione, lettura del testo e classificazione;
 - nel menu a sinistra c'è una pagina per ogni categoria (Deliberations,
-  Determinations, Ordinances, Other, Uncertain) con le anteprime dei documenti,
+  Determinations, Ordinances, Other) con le anteprime dei documenti,
   ognuno con l'etichetta **To review**, **Reviewed** o **Corrected**, e il
   numero di documenti ancora da revisionare;
 - **Open** mostra il documento accanto alla proposta del modello (categoria,
@@ -224,10 +221,9 @@ lo estrae).
 Ogni classificazione viene aggiunta a `data/work/albo.db` senza cancellare le
 precedenti: lo storico permette di confrontare modelli e prompt diversi. La
 pipeline usa sempre l'**ultima** classificazione con lo stesso testo, lo stesso
-modello e la stessa versione del prompt (`cls-v1`).
+modello e la stessa versione del prompt (`cls-v2`).
 
-- Senza `--force` un documento già classificato (anche `UNCERTAIN`) non viene
-  rimandato al modello.
+- Senza `--force` un documento già classificato non viene rimandato al modello.
 - Con `--force` (`classify --force`, `process-file --force`, `evaluate --force`)
   il modello viene richiamato e si aggiunge una nuova riga allo storico.
 - Cambiando modello o prompt, i documenti vengono riclassificati anche senza `--force`.
@@ -246,7 +242,7 @@ query = """SELECT d.original_name, d.needs_review, e.record_json,
                    AND r.doc_type IS NOT NULL ORDER BY r.id DESC LIMIT 1)
            FROM documents d
            JOIN extractions e ON e.id = (SELECT MAX(id) FROM extractions
-                                         WHERE doc_id = d.doc_id AND prompt_version = 'cls-v1')
+                                         WHERE doc_id = d.doc_id AND prompt_version = 'cls-v2')
            ORDER BY d.original_name"""
 for name, review, record, human in c.execute(query):
     r = json.loads(record)
@@ -282,7 +278,7 @@ La valutazione confronta le categorie del modello con quelle corrette della
 ground truth:
 
 ```powershell
-.\.venv\Scripts\python.exe -m albo evaluate --dir data\input\eval_pdf --gold data\input\Ground_truth_documenti_comunali.csv
+.\.venv\Scripts\python.exe -m albo evaluate --dir data\input\eval_pdf --gold data\input\ground_truth.csv
 ```
 
 Per ogni riga del CSV il comando trova il file corrispondente, lo classifica con
@@ -298,20 +294,23 @@ e alla fine stampa un riepilogo con la cartella dei risultati.
 ### Formato della ground truth
 
 CSV esportato da Excel (UTF-8, con o senza BOM), separatore `;` oppure `,`.
-Intestazione attesa:
+Intestazione attuale:
 
 ```
-file_code;source_municipality;doc_type;doc_subtype;act_number;act_year;adoption_date;subject;source_format;notes
+id,comune,file,file_originale,document_type,etichetta_originale,issuing_authority,act_number,adoption_date,subject,estensione,url_fonte
 ```
 
-- Obbligatorie: `file_code` e `doc_type`. Facoltative: `source_municipality`,
-  `split` (`dev` o `test`), `notes`. Le altre colonne vengono ignorate.
-- `file_code` (es. `PES-2026-001`) è il nome del file in `--dir` senza estensione
-  (`.pdf`, `.p7m` o `.pdf.p7m`), maiuscole e minuscole indifferenti. File
-  mancanti o presenti due volte vengono segnalati e la riga viene saltata.
-- `doc_type`: `delibera`, `determinazione` o `determina`, `ordinanza`, `altro`
-  (oppure `DELIBERATION`, `DETERMINATION`, `ORDINANCE`, `OTHER`). `UNCERTAIN`
-  non è ammesso; un valore sconosciuto ferma il comando indicando la riga.
+La valutazione misura solo la classificazione, quindi legge poche colonne:
+
+- `file` (es. `CM_0001.pdf`): il nome del file in `--dir`; l'estensione
+  (`.pdf`, `.p7m` o `.pdf.p7m`) e maiuscole/minuscole non contano. Se manca si
+  usa `id`. File mancanti o presenti due volte vengono segnalati e la riga viene saltata.
+- `document_type`: la categoria corretta, `delibera`, `determinazione` o
+  `determina`, `ordinanza`, `altro` (oppure `DELIBERATION`, `DETERMINATION`,
+  `ORDINANCE`, `OTHER`). Un valore sconosciuto ferma il comando indicando la riga.
+- `comune` (facoltativa) e `split` (facoltativa, `dev` o `test`). Tutte le
+  altre colonne vengono ignorate.
+- Il vecchio formato (`file_code`, `doc_type`, `source_municipality`) è ancora accettato.
 - Righe vuote ignorate, spazi rimossi, cella vuota = valore assente.
 
 ## 4. Leggere le metriche
@@ -336,9 +335,9 @@ start "$($ultima.FullName)\predictions.csv"
 `NO_RESPONSE` indica un documento per cui il modello non ha dato una risposta valida.
 
 - **Accuracy su tutti i documenti**: quanti documenti hanno la categoria giusta.
-  `UNCERTAIN` e `NO_RESPONSE` contano come errori.
-- **Copertura**: su quanti documenti il modello ha deciso una categoria (cioè
-  non `UNCERTAIN` né `NO_RESPONSE`), giusta o sbagliata.
+  `NO_RESPONSE` conta come errore.
+- **Copertura**: su quanti documenti il modello ha dato una categoria (cioè
+  non `NO_RESPONSE`), giusta o sbagliata.
 - **Accuracy sui decisi**: quanti sono giusti tra i documenti su cui ha deciso.
 - **Precision** di una categoria: tra i documenti messi in quella categoria,
   quanti lo erano davvero. **Recall**: tra i documenti veri di quella categoria,
@@ -346,7 +345,7 @@ start "$($ultima.FullName)\predictions.csv"
 - **Macro-F1**: media degli F1 delle categorie presenti, così le categorie rare
   pesano quanto quelle frequenti.
 - **Matrice di confusione**: righe = categoria vera, colonne = categoria prevista
-  (comprese `UNCERTAIN` e `NO_RESPONSE`); i numeri sulla diagonale sono i successi.
+  (compresa `NO_RESPONSE`); i numeri sulla diagonale sono i successi.
 - **Latenza** media e mediana per documento (somma dei tentativi), documenti
   **riletti per intero** e **token** totali, se il provider li fornisce.
 
@@ -357,7 +356,7 @@ montata nel container come `/app/data`; provider e modello si impostano nel `.en
 
 ```powershell
 docker compose run --rm --build pipeline process-file /app/data/input/eval_pdf/PES-2026-001.pdf
-docker compose run --rm pipeline evaluate --dir /app/data/input/eval_pdf --gold /app/data/input/Ground_truth_documenti_comunali.csv
+docker compose run --rm pipeline evaluate --dir /app/data/input/eval_pdf --gold /app/data/input/ground_truth.csv
 ```
 
 Compose avvia PostgreSQL 18 (database `adrc` nel volume `postgres-data`) e, con

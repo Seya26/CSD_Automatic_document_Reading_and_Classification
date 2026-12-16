@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-PROMPT_VERSION = "cls-v1"
+PROMPT_VERSION = "cls-v2"
 
 SYSTEM_PROMPT = """You classify Italian municipal acts published on an albo pretorio (official notice board).
 For the document provided, call the tool `record_extraction` exactly once.
@@ -17,7 +17,6 @@ Document types:
   "DETERMINA", operative verb "DETERMINA".
 - ORDINANCE: ordinanza of the Sindaco or of a dirigente. Cues: "ORDINANZA", operative verb "ORDINA".
 - OTHER: any other kind of document (avvisi, bandi, decreti, pubblicazioni, graduatorie, ...).
-- UNCERTAIN: the text does not allow a reliable choice (illegible OCR, truncated, ambiguous).
 Choose the type from what the act IS, not from the documents it quotes: a determina often cites a delibera.
 
 Evidence: in type_evidence copy a short VERBATIM excerpt (max 200 characters) from the document that shows

@@ -42,7 +42,7 @@ def process_file(db: Database, settings: Settings, path: Path, *, municipality: 
         raise_stage_error("preprocess")
     current = db.current_text(doc_id)
     prediction = db.latest_prediction(doc_id)
-    # A saved prediction (UNCERTAIN included) for the same text, model and prompt is reused;
+    # A saved prediction for the same text, model and prompt is reused;
     # the municipality is document metadata only, so changing it does not require a new classification.
     if (not force and prediction and prediction["text_version"] == current["version"]
             and prediction["model"] == settings.classification_model and prediction["prompt_version"] == PROMPT_VERSION):
@@ -61,8 +61,6 @@ def process_file(db: Database, settings: Settings, path: Path, *, municipality: 
     category = json.loads(db.latest_prediction(doc_id)["record_json"])["doc_type"]
     review = db.latest_review(doc_id)
     if archived is False:
-        if category == "UNCERTAIN" and not review:
-            raise RuntimeError("Categoria incerta: PDF archiviato, da verificare da parte dell'operatore")
         if review:
             raise RuntimeError("Scheda da verificare nell'archivio PostgreSQL")
     if review:

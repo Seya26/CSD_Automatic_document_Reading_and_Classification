@@ -37,3 +37,22 @@ def test_ollama_client_returns_structured_json(monkeypatch):
     assert result.data == {"doc_type": "OTHER"}
     assert result.usage == {"input_tokens": 12, "output_tokens": 7}
     assert result.latency_ms == 2
+
+
+def test_ollama_client_drops_half_emoji_from_the_answer(monkeypatch):
+    # The model wrote the JSON escape of half an emoji: json.loads turns it into a lone surrogate,
+    # which used to crash the run when the answer was written to the database or the console.
+    content = '{"doc_type": "DELIBERATION", "type_evidence": "DELIBERAZIONE \\ud83c DI GIUNTA \\ud83c\\udfdb"}'
+
+    class Response:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"message": {"content": content}}
+
+    monkeypatch.setattr("albo.llm.client.requests.post", lambda url, *, json, timeout: Response())
+    result = OllamaClient("llama3.1:latest").extract("system prompt", "user message", EXTRACTION_TOOL)
+
+    assert result.data["type_evidence"] == "DELIBERAZIONE  DI GIUNTA \U0001f3db"
+    result.data["type_evidence"].encode("utf-8")

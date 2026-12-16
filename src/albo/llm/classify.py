@@ -16,7 +16,6 @@ from ..core.pipeline_log import proposal_details
 from ..ingestion.inbox import pending_inbox_documents
 from ..preprocessing.store import preprocess_document
 from ..core.schema import EXTRACTION_TOOL, LLMExtraction, OutputRecord, Provenance
-from ..core.taxonomy import DocType
 from .client import LLMClient
 from .prompts import PROMPT_VERSION, build_system_prompt, build_user_message, load_fewshot, smart_truncate
 
@@ -53,7 +52,7 @@ def pages_read(text_row: sqlite3.Row | dict) -> str:
 
 def classify_document(db: Database, settings: Settings, client: LLMClient, doc_id: str,
                       system_prompt: str | None = None) -> str:
-    """Returns 'classified', 'uncertain' (saved, to be checked by an operator) or 'error'."""
+    """Returns 'classified' or 'error'."""
     doc = db.get_document(doc_id)
     current = db.current_text(doc_id)
     if doc is None or current is None:
@@ -70,9 +69,6 @@ def classify_document(db: Database, settings: Settings, client: LLMClient, doc_i
         preview = current["scope"] == "edges"
         text = sent_text(current, settings.llm_max_chars)
         prompt = system_prompt
-        if preview:
-            prompt += ("\nOnly the first and last pages are provided. If the category cannot be determined,"
-                       " return UNCERTAIN to request the remaining pages.")
         pages = pages_read(current)
         db.log(doc_id, "classify", "started",
                f"Pagine: {pages} | Caratteri inviati: {len(text)}/{len(current['text'])} | "
@@ -99,9 +95,7 @@ def classify_document(db: Database, settings: Settings, client: LLMClient, doc_i
             check = quote_check(extraction.type_evidence, text)
             db.log(doc_id, "classify", "proposal", f"Risposta ricevuta in {result.latency_ms} ms",
                    details=proposal_details(attempt, result, extraction, check, pages))
-            if not (preview and extraction.doc_type == DocType.UNCERTAIN):
-                break
-            reason = "Categoria incerta sulla prima e ultima pagina"
+            break
 
         db.log(doc_id, "classify", "expanded", reason, details={"attempt": attempt})
         if preprocess_document(db, settings, doc_id, full=True) == "error":
@@ -121,10 +115,6 @@ def classify_document(db: Database, settings: Settings, client: LLMClient, doc_i
         usage=result.usage, latency_ms=result.latency_ms,
     )
     file_document(db, settings, doc_id, record.doc_type)
-    if record.doc_type == DocType.UNCERTAIN:
-        db.log(doc_id, "classify", "uncertain", "Categoria incerta: da verificare da parte dell'operatore",
-               details={"attempt": attempt})
-        return "uncertain"
     db.log(doc_id, "classify", "classified", f"Categoria proposta: {record.doc_type.value}",
            details={"attempt": attempt})
     return "classified"
@@ -137,7 +127,7 @@ def classify_all(db: Database, settings: Settings, client: LLMClient, *, force: 
     if limit:
         docs = docs[:limit]
     system_prompt = build_system_prompt(load_fewshot(settings.fewshot_file))
-    results = {"classified": 0, "uncertain": 0, "error": 0}
+    results = {"classified": 0, "error": 0}
     for done, doc in enumerate(docs):
         if progress:
             progress(done, len(docs), doc["doc_id"])

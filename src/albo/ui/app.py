@@ -21,7 +21,6 @@ CATEGORIES = {
     DocType.DETERMINATION: ("Determinations", ":material/assignment:"),
     DocType.ORDINANCE: ("Ordinances", ":material/campaign:"),
     DocType.OTHER: ("Other", ":material/folder:"),
-    DocType.UNCERTAIN: ("Uncertain", ":material/help:"),
 }
 SUFFIXES = {".pdf", ".p7m"}
 THUMBNAIL_WIDTH, PAGE_WIDTH = 200, 900  # pixels of the rendered pages
@@ -313,8 +312,7 @@ def run_classification(settings, db: Database) -> str:
         bar.progress(1.0, text="Classification finished")
         status.update(label="Classification finished", state="complete", expanded=False)
 
-    summary = (f"{results['classified']} classified, {results['uncertain']} uncertain, "
-               f"{results['error']} failed")
+    summary = f"{results['classified']} classified, {results['error']} failed"
     if ingested["skipped"]:
         summary += f", {ingested['skipped']} invalid files"
     summary += ". Every proposal now waits for a human review."

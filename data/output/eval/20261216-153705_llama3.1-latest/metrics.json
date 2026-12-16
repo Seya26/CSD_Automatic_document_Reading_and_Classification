@@ -1,0 +1,99 @@
+{
+  "run": {
+    "run_id": "a47e59bdc9f2437486e65c5e5c5aa987",
+    "started_at": "2026-12-16T14:20:44+00:00",
+    "provider": "ollama",
+    "model": "llama3.1:latest",
+    "prompt_version": "cls-v1",
+    "split": null,
+    "gold_file": "ground_truth.csv",
+    "folder": "data\\input\\eval_pdf",
+    "force": false
+  },
+  "pipeline": {
+    "n": 543,
+    "correct": 530,
+    "accuracy": 0.9760589318600368,
+    "decided": 543,
+    "coverage": 1.0,
+    "accuracy_on_decided": 0.9760589318600368,
+    "uncertain": 0,
+    "uncertain_rate": 0.0,
+    "no_response": 0,
+    "no_response_rate": 0.0,
+    "per_class": {
+      "DELIBERATION": {
+        "precision": 0.992,
+        "recall": 1.0,
+        "f1": 0.9959839357429718,
+        "support": 124,
+        "predicted": 125
+      },
+      "DETERMINATION": {
+        "precision": 1.0,
+        "recall": 1.0,
+        "f1": 1.0,
+        "support": 200,
+        "predicted": 200
+      },
+      "ORDINANCE": {
+        "precision": 0.9381443298969072,
+        "recall": 1.0,
+        "f1": 0.9680851063829787,
+        "support": 182,
+        "predicted": 194
+      },
+      "OTHER": {
+        "precision": 1.0,
+        "recall": 0.6486486486486487,
+        "f1": 0.7868852459016393,
+        "support": 37,
+        "predicted": 24
+      }
+    },
+    "macro_f1": 0.9377385720068975,
+    "confusion": {
+      "DELIBERATION": {
+        "DELIBERATION": 124,
+        "DETERMINATION": 0,
+        "ORDINANCE": 0,
+        "OTHER": 0,
+        "UNCERTAIN": 0,
+        "NO_RESPONSE": 0
+      },
+      "DETERMINATION": {
+        "DELIBERATION": 0,
+        "DETERMINATION": 200,
+        "ORDINANCE": 0,
+        "OTHER": 0,
+        "UNCERTAIN": 0,
+        "NO_RESPONSE": 0
+      },
+      "ORDINANCE": {
+        "DELIBERATION": 0,
+        "DETERMINATION": 0,
+        "ORDINANCE": 182,
+        "OTHER": 0,
+        "UNCERTAIN": 0,
+        "NO_RESPONSE": 0
+      },
+      "OTHER": {
+        "DELIBERATION": 1,
+        "DETERMINATION": 0,
+        "ORDINANCE": 12,
+        "OTHER": 24,
+        "UNCERTAIN": 0,
+        "NO_RESPONSE": 0
+      }
+    }
+  },
+  "runtime": {
+    "latency_ms_mean": 1630.7403314917126,
+    "latency_ms_median": 1473,
+    "expanded_to_full_text": 0,
+    "reused_predictions": 0,
+    "input_tokens": 774510,
+    "output_tokens": 32759
+  },
+  "problems": []
+}

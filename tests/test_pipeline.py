@@ -81,7 +81,7 @@ def test_municipality_is_not_inferred_without_override(env, tmp_path):
     document = db.list_documents()[0]
     assert document["municipality"] == ""
     assert preprocess_all(db, settings)["new"] == 1
-    assert classify_all(db, settings, FakeClient(fake_model)) == {"classified": 1, "uncertain": 0, "error": 0}
+    assert classify_all(db, settings, FakeClient(fake_model)) == {"classified": 1, "error": 0}
     assert db.get_document(document["doc_id"])["municipality"] == ""
 
 
@@ -115,8 +115,8 @@ def confirm_all(db):
 
 def test_full_flow(env, tmp_path):
     settings, db, ids = build(env, tmp_path)
-    assert classify_all(db, settings, FakeClient(fake_model)) == {"classified": 5, "uncertain": 0, "error": 0}
-    assert classify_all(db, settings, FakeClient(fake_model)) == {"classified": 0, "uncertain": 0, "error": 0}
+    assert classify_all(db, settings, FakeClient(fake_model)) == {"classified": 5, "error": 0}
+    assert classify_all(db, settings, FakeClient(fake_model)) == {"classified": 0, "error": 0}
     assert db.final_records() == []  # nothing is final until a person has reviewed it
     confirm_all(db)
     assert {record["doc_id"] for record in db.final_records()} == set(ids.values())
@@ -277,10 +277,9 @@ def test_remote_portal_does_not_set_the_issuer(env, tmp_path, monkeypatch):
     assert doc["municipality"] == ""
 
 
-@pytest.mark.parametrize("kind", ["ordinary", "uncertain", "malformed", "still_uncertain"])
+@pytest.mark.parametrize("kind", ["ordinary", "malformed"])
 def test_progressive_classification(env, tmp_path, monkeypatch, kind):
-    """UNCERTAIN or malformed on the first and last page -> full text; on the full text every
-    valid answer is saved, UNCERTAIN included."""
+    """A malformed answer on the first and last page -> the full text is read and sent."""
     import pymupdf
     from albo.ingestion.ingest import ingest_bytes
     from albo.preprocessing import store
@@ -306,8 +305,6 @@ def test_progressive_classification(env, tmp_path, monkeypatch, kind):
 
     def respond(message):
         requests.append(message)
-        if kind == "still_uncertain" or (kind == "uncertain" and len(requests) == 1):
-            return {"doc_type": "UNCERTAIN", "type_evidence": None, "type_confidence": 0.2}
         if kind == "malformed" and len(requests) == 1:
             return {"doc_type": "DELIBERA"}
         return fake_model(message)
@@ -319,13 +316,11 @@ def test_progressive_classification(env, tmp_path, monkeypatch, kind):
     else:
         assert len(requests) == 2 and "PAGINA INTERNA" in requests[1] and extracted == [0, 2, 1]
         assert db.one("SELECT 1 FROM processing_log WHERE doc_id=? AND status='expanded'", (doc_id,))
-    expected = "UNCERTAIN" if kind == "still_uncertain" else "DELIBERATION"
-    assert status == {"classified": int(kind != "still_uncertain"), "uncertain": int(kind == "still_uncertain"),
-                      "error": 0}
+    assert status == {"classified": 1, "error": 0}
     prediction = db.latest_prediction(doc_id)
-    assert json.loads(prediction["record_json"])["doc_type"] == expected
+    assert json.loads(prediction["record_json"])["doc_type"] == "DELIBERATION"
     assert db.current_text(doc_id)["scope"] == ("edges" if kind == "ordinary" else "full")
-    assert bool(db.get_document(doc_id)["needs_review"]) == (kind == "still_uncertain")
+    assert not db.get_document(doc_id)["needs_review"]
 
 
 def test_three_field_answer_is_saved_and_quote_checked(env, tmp_path):
@@ -374,12 +369,12 @@ def test_quote_check_normalisation():
     assert quote_check(None, text) == quote_check("  ", text) == "assente"
 
 
-def test_uncertain_is_not_resent_but_errors_are_retried(env, tmp_path):
-    """needs_review=1 for both, but only a document without any saved prediction goes back to the LLM."""
+def test_saved_predictions_are_not_resent_but_errors_are_retried(env, tmp_path):
+    """Only a document without any saved prediction goes back to the LLM."""
     settings, db = env
     folder = tmp_path / "in"
     folder.mkdir()
-    make_pdf(folder / "incerto.pdf", DOCS["d4"][2])
+    make_pdf(folder / "avviso.pdf", DOCS["d4"][2])
     make_pdf(folder / "errore.pdf", DOCS["d1"][2])
     ingest_local(db, settings, folder)
     preprocess_all(db, settings)
@@ -388,47 +383,23 @@ def test_uncertain_is_not_resent_but_errors_are_retried(env, tmp_path):
     def respond(user):
         calls.append(user)
         if "AVVISO PUBBLICO" in user:
-            return {"doc_type": "UNCERTAIN", "type_evidence": None, "type_confidence": 0.3}
+            return {"doc_type": "OTHER", "type_evidence": None, "type_confidence": 0.3}
         return {"doc_type": "DELIBERA"}          # malformed: nothing is saved
 
-    assert classify_all(db, settings, FakeClient(respond)) == {"classified": 0, "uncertain": 1, "error": 1}
-    assert all(doc["needs_review"] for doc in db.list_documents())
+    assert classify_all(db, settings, FakeClient(respond)) == {"classified": 1, "error": 1}
+    names = {doc["original_name"]: doc for doc in db.list_documents()}
+    assert names["errore.pdf"]["needs_review"] == 1 and names["avviso.pdf"]["needs_review"] == 0
     def recorded(user):
         calls.append(user)
         return fake_model(user)
 
     calls.clear()
-    assert classify_all(db, settings, FakeClient(recorded)) == {"classified": 1, "uncertain": 0, "error": 0}
+    assert classify_all(db, settings, FakeClient(recorded)) == {"classified": 1, "error": 0}
     assert len(calls) == 1 and "N. 45 del 12/03/2025" in calls[0]
     names = {doc["original_name"]: doc for doc in db.list_documents()}
-    assert names["errore.pdf"]["needs_review"] == 0 and names["incerto.pdf"]["needs_review"] == 1
+    assert names["errore.pdf"]["needs_review"] == 0 and names["avviso.pdf"]["needs_review"] == 0
     calls.clear()
     assert classify_all(db, settings, FakeClient(recorded), force=True)["classified"] == 2
-    assert len(calls) == 2
-
-
-def test_process_file_reuses_uncertain_prediction(env, tmp_path, monkeypatch):
-    from albo.cli import main
-
-    _, db = env
-    monkeypatch.setenv("OLLAMA_MODEL", "fake-model")
-    path = make_pdf(tmp_path / "incerto.pdf", DOCS["d4"][2])
-    calls = []
-
-    def uncertain(user):
-        calls.append(user)
-        return {"doc_type": "UNCERTAIN", "type_evidence": None, "type_confidence": 0.3}
-
-    monkeypatch.setattr("albo.llm.client.create_client", lambda settings: FakeClient(uncertain))
-    archived = []
-    monkeypatch.setattr("albo.output.postgres_archive.archive", lambda db, *, doc_id: archived.append(doc_id) or False)
-    for _ in range(2):
-        with pytest.raises(SystemExit):
-            main(["process-file", str(path)])
-    assert len(calls) == 1 and len(archived) == 2
-    assert db.list_documents()[0]["needs_review"] == 1
-    with pytest.raises(SystemExit):
-        main(["process-file", "--force", str(path)])
     assert len(calls) == 2
 
 
@@ -449,9 +420,9 @@ def test_classified_pdfs_are_copied_into_category_folders(env, tmp_path):
 
     # A new classification moves the copy to the new category.
     doc_id = next(d["doc_id"] for d in db.list_documents() if d["original_name"] == "d4.pdf")
-    file_document(db, settings, doc_id, "UNCERTAIN")
+    file_document(db, settings, doc_id, "ORDINANCE")
     assert not (out / "OTHER" / "d4.pdf").exists()
-    assert (out / "UNCERTAIN" / "d4.pdf").is_file()
+    assert (out / "ORDINANCE" / "d4.pdf").is_file()
 
 
 def test_old_flat_data_folder_is_moved_once(env, tmp_path):
@@ -496,7 +467,7 @@ def test_inbox_is_emptied_of_classified_files_only(env, tmp_path):
     ingest_local(db, settings, inbox)
     ingest_local(db, settings, other)
     preprocess_all(db, settings)
-    assert classify_all(db, settings, FakeClient(_fails_on_ordinance)) == {"classified": 3, "uncertain": 0, "error": 1}
+    assert classify_all(db, settings, FakeClient(_fails_on_ordinance)) == {"classified": 3, "error": 1}
 
     # d3 got no valid answer: it stays to be retried. The other folder is never touched.
     assert sorted(p.name for p in inbox.iterdir()) == ["d3.pdf"]
@@ -554,7 +525,7 @@ def test_human_review_prevails_over_the_model(env, tmp_path):
 
     # The reviewer corrects the proposal: the file moves and the decision is final.
     with pytest.raises(ValueError):
-        db.add_review(doc_id, "UNCERTAIN")
+        db.add_review(doc_id, "CIRCOLARE")
     db.add_review(doc_id, "ORDINANCE", reviewer="mario", note="ordinanza mascherata da avviso")
     from albo.output.filing import file_document
     file_document(db, settings, doc_id, "OTHER")
