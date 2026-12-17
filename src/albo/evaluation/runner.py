@@ -16,7 +16,7 @@ from ..llm.prompts import PROMPT_VERSION, build_system_prompt, load_fewshot
 from ..core.pipeline_log import current_run
 from ..preprocessing.store import preprocess_document
 from .ground_truth import GoldRow, index_files, read_ground_truth
-from .metrics import NO_RESPONSE, classification_metrics, runtime_metrics
+from .metrics import classification_metrics, runtime_metrics
 from .report import write_outputs
 
 
@@ -37,8 +37,9 @@ def _last_id(db: Database, table: str) -> int:
 
 
 def _evaluate_document(db: Database, settings: Settings, client: LLMClient, doc_id: str, *,
-                       force: bool, system_prompt: str) -> dict:
-    """Preprocess and classify one document; return what the report needs about it."""
+                       force: bool, system_prompt: str) -> dict | None:
+    """Preprocess and classify one document; return what the report needs about it,
+    or None when no valid category was obtained."""
     first_event = _last_id(db, "processing_log")
     extraction = None
     reused = False
@@ -69,19 +70,13 @@ def _evaluate_document(db: Database, settings: Settings, client: LLMClient, doc_
         latency = sum(item["latency_ms"] for item in timed) if timed else None
         usages = [item.get("usage") or {} for item in timed]
 
-    if extraction is not None:
-        text_row = db.one("SELECT * FROM text_versions WHERE doc_id=? AND version=?",
-                          (doc_id, extraction["text_version"]))
-        record = json.loads(extraction["record_json"])
-        predicted, evidence = record["doc_type"], record.get("type_evidence")
-        check = quote_check(evidence, sent_text(text_row, settings.llm_max_chars))
-    else:
-        text_row = db.current_text(doc_id)
-        predicted, evidence, check = NO_RESPONSE, None, ""
-    if reused:
-        expanded = bool(text_row["scope"] == "full" and text_row["n_pages"] > 2)
-    else:
-        expanded = any(event["status"] == "expanded" for event in events)
+    if extraction is None:
+        return None
+    text_row = db.one("SELECT * FROM text_versions WHERE doc_id=? AND version=?",
+                      (doc_id, extraction["text_version"]))
+    record = json.loads(extraction["record_json"])
+    predicted, evidence = record["doc_type"], record.get("type_evidence")
+    check = quote_check(evidence, sent_text(text_row, settings.llm_max_chars))
 
     def tokens(key: str) -> int | None:
         values = [usage[key] for usage in usages if key in usage]
@@ -89,16 +84,15 @@ def _evaluate_document(db: Database, settings: Settings, client: LLMClient, doc_
 
     return {
         "doc_id": doc_id,
-        "extraction_id": extraction["id"] if extraction is not None else None,
+        "extraction_id": extraction["id"],
         "predicted": predicted,
         "type_evidence": evidence,
         "citazione_trovata": check,
-        "pagine_lette": pages_read(text_row) if text_row is not None else "",
+        "pagine_lette": pages_read(text_row),
         "tentativi": 0 if reused else sum(event["status"] == "started" for event in events),
         "latency_ms": latency,
         "input_tokens": tokens("input_tokens"),
         "output_tokens": tokens("output_tokens"),
-        "expanded": expanded,
         "reused": reused,
     }
 
@@ -148,6 +142,10 @@ def run_evaluation(db: Database, settings: Settings, folder: Path, gold_path: Pa
         _store_gold(db, doc_id, row, path.name)
         print(f"[{index}/{len(gold_rows)}] {path.name}", flush=True)
         result = _evaluate_document(db, settings, client, doc_id, force=force, system_prompt=system_prompt)
+        if result is None:
+            problems.append(f"Riga {row.line}: {path.name}: nessuna categoria valida (testo non leggibile o "
+                            "risposta del modello non valida), riga ignorata")
+            continue
         result.update(file_code=row.file_code, filename=path.name, gold=row.doc_type,
                       correct=result["predicted"] == row.doc_type, provider=settings.llm_provider,
                       model=client.model, prompt_version=PROMPT_VERSION)
@@ -184,11 +182,8 @@ def _print_summary(summary: dict, out: Path) -> None:
     pipeline, runtime = summary["pipeline"], summary["runtime"]
     print(f"\nValutazione {summary['run']['model']} / prompt {summary['run']['prompt_version']}: "
           f"{pipeline['n']} documenti")
-    print(f"  Accuracy (tutti)        {_pct(pipeline['accuracy'])}  ({pipeline['correct']}/{pipeline['n']})")
+    print(f"  Accuracy                {_pct(pipeline['accuracy'])}  ({pipeline['correct']}/{pipeline['n']})")
     print(f"  Macro-F1                {_pct(pipeline['macro_f1'])}")
-    print(f"  Copertura               {_pct(pipeline['coverage'])}  (accuracy sui decisi {_pct(pipeline['accuracy_on_decided'])})")
-    print(f"  NO_RESPONSE             {pipeline['no_response']}")
-    print(f"  Riletti per intero      {runtime['expanded_to_full_text']}")
     if runtime["latency_ms_mean"] is not None:
         print(f"  Latenza media/mediana   {runtime['latency_ms_mean']:.0f} / {runtime['latency_ms_median']:.0f} ms")
     for problem in summary["problems"]:

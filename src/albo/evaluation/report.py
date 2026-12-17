@@ -6,7 +6,6 @@ import json
 from pathlib import Path
 
 from .ground_truth import LABELS
-from .metrics import COLUMNS
 
 CSV_COLUMNS = ("file_code", "filename", "doc_id", "gold", "predicted", "correct", "type_evidence",
                "citazione_trovata", "pagine_lette", "tentativi", "latency_ms", "provider", "model",
@@ -33,11 +32,8 @@ def _pct(value: float | None) -> str:
 def _metrics_section(title: str, metrics: dict) -> list[str]:
     lines = [f"## {title}", "",
              "| Misura | Valore |", "|---|---|",
-             f"| Accuracy su tutti i documenti | {_pct(metrics['accuracy'])} ({metrics['correct']}/{metrics['n']}) |",
-             f"| Copertura (documenti decisi) | {_pct(metrics['coverage'])} ({metrics['decided']}/{metrics['n']}) |",
-             f"| Accuracy sui decisi | {_pct(metrics['accuracy_on_decided'])} |",
+             f"| Accuracy | {_pct(metrics['accuracy'])} ({metrics['correct']}/{metrics['n']}) |",
              f"| Macro-F1 | {_pct(metrics['macro_f1'])} |",
-             f"| NO_RESPONSE | {metrics['no_response']} ({_pct(metrics['no_response_rate'])}) |",
              "", "| Categoria | Precision | Recall | F1 | Documenti veri | Previsti |", "|---|---|---|---|---|---|"]
     for label in LABELS:
         item = metrics["per_class"][label]
@@ -47,10 +43,10 @@ def _metrics_section(title: str, metrics: dict) -> list[str]:
         lines.append(f"| {label} | {_pct(item['precision'])} | {_pct(item['recall'])} | {_pct(item['f1'])} "
                      f"| {item['support']} | {item['predicted']} |")
     lines += ["", "Matrice di confusione (righe = categoria vera, colonne = categoria prevista):", "",
-              "| Vero \\ Previsto | " + " | ".join(COLUMNS) + " |",
-              "|---|" + "---|" * len(COLUMNS)]
+              "| Vero \\ Previsto | " + " | ".join(LABELS) + " |",
+              "|---|" + "---|" * len(LABELS)]
     for label in LABELS:
-        lines.append(f"| {label} | " + " | ".join(str(metrics["confusion"][label][c]) for c in COLUMNS) + " |")
+        lines.append(f"| {label} | " + " | ".join(str(metrics["confusion"][label][c]) for c in LABELS) + " |")
     return lines + [""]
 
 
@@ -66,7 +62,6 @@ def render_report(summary: dict) -> str:
              f"- Ground truth: {run['gold_file']}" + (f", split {run['split']}" if run["split"] else ""),
              f"- Documenti valutati: {summary['pipeline']['n']}",
              f"- Latenza media / mediana: {ms(runtime['latency_ms_mean'])} / {ms(runtime['latency_ms_median'])}",
-             f"- Documenti riletti per intero: {runtime['expanded_to_full_text']}",
              f"- Previsioni riutilizzate (senza --force): {runtime['reused_predictions']}",
              f"- Token in ingresso / in uscita: {runtime['input_tokens'] or 'n.d.'} / "
              f"{runtime['output_tokens'] or 'n.d.'}", ""]

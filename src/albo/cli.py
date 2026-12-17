@@ -131,7 +131,9 @@ def cmd_evaluate(args: argparse.Namespace) -> None:
     from .llm.client import create_client
 
     db, settings = _db()
-    run_evaluation(db, settings, Path(args.dir), Path(args.gold), split=args.split,
+    folder = Path(args.dir) if args.dir else settings.eval_dir / "eval_pdf"
+    gold = Path(args.gold) if args.gold else settings.eval_dir / "ground_truth.csv"
+    run_evaluation(db, settings, folder, gold, split=args.split,
                    out=Path(args.out) if args.out else None, force=args.force, client=create_client(settings))
 
 
@@ -182,8 +184,8 @@ def main(argv: list[str] | None = None) -> None:
     p.set_defaults(func=cmd_export_final)
 
     p = sub.add_parser("evaluate", help="compare the classification with a labelled CSV")
-    p.add_argument("--dir", required=True, help="folder with the PDF/P7M files named after file_code")
-    p.add_argument("--gold", required=True, help="ground truth CSV (file, document_type, ...)")
+    p.add_argument("--dir", help="folder with the PDF/P7M files (default data/input/eval/eval_pdf)")
+    p.add_argument("--gold", help="ground truth CSV with file, document_type, ... (default data/input/eval/ground_truth.csv)")
     p.add_argument("--split", choices=("dev", "test"), help="evaluate only the rows of this split")
     p.add_argument("--out", help="output folder (default data/output/eval/<date-time>_<model>)")
     p.add_argument("--force", action="store_true", help="classify again even if a prediction already exists")

@@ -92,23 +92,19 @@ def test_file_code_matches_name_without_extension(tmp_path):
 def test_metrics_on_handmade_matrix():
     gold = ["DELIBERATION"] * 3 + ["DETERMINATION"] * 2 + ["ORDINANCE", "OTHER"]
     predicted = ["DELIBERATION", "DELIBERATION", "DETERMINATION", "DETERMINATION", "OTHER",
-                 "NO_RESPONSE", "OTHER"]
+                 "DETERMINATION", "OTHER"]
     m = classification_metrics(gold, predicted)
-    assert (m["n"], m["correct"], m["decided"]) == (7, 4, 6)
+    assert (m["n"], m["correct"]) == (7, 4)
     assert m["accuracy"] == pytest.approx(4 / 7)
-    assert m["coverage"] == pytest.approx(6 / 7)
-    assert m["accuracy_on_decided"] == pytest.approx(4 / 6)
-    assert m["no_response"] == 1
     deliberation = m["per_class"]["DELIBERATION"]
     assert (deliberation["precision"], deliberation["recall"], deliberation["f1"]) == pytest.approx((1, 2 / 3, 0.8))
-    assert m["per_class"]["DETERMINATION"]["f1"] == pytest.approx(0.5)
+    assert m["per_class"]["DETERMINATION"]["f1"] == pytest.approx(0.4)
     assert m["per_class"]["ORDINANCE"]["f1"] == 0
     assert m["per_class"]["OTHER"]["f1"] == pytest.approx(2 / 3)
-    assert m["macro_f1"] == pytest.approx((0.8 + 0.5 + 0 + 2 / 3) / 4)
-    assert m["confusion"]["DELIBERATION"] == {"DELIBERATION": 2, "DETERMINATION": 1, "ORDINANCE": 0, "OTHER": 0,
-                                              "NO_RESPONSE": 0}
+    assert m["macro_f1"] == pytest.approx((0.8 + 0.4 + 0 + 2 / 3) / 4)
+    assert m["confusion"]["DELIBERATION"] == {"DELIBERATION": 2, "DETERMINATION": 1, "ORDINANCE": 0, "OTHER": 0}
     assert m["confusion"]["DETERMINATION"]["OTHER"] == 1
-    assert m["confusion"]["ORDINANCE"]["NO_RESPONSE"] == 1
+    assert m["confusion"]["ORDINANCE"]["DETERMINATION"] == 1
 
 
 def test_new_database_has_evaluation_tables(tmp_path):
@@ -173,15 +169,15 @@ def test_run_evaluation_end_to_end(env, tmp_path, monkeypatch):
     summary = run_evaluation(db, settings, folder, gold, out=out, client=FakeClient(respond))
     assert len(calls) == 4
     pipeline = summary["pipeline"]
-    assert (pipeline["n"], pipeline["correct"], pipeline["no_response"]) == (4, 2, 1)
+    assert (pipeline["n"], pipeline["correct"]) == (3, 2)
     assert "baseline" not in summary
-    assert len(summary["problems"]) == 2
+    assert len(summary["problems"]) == 3
+    assert any("PES-2026-004.pdf: nessuna categoria valida" in p for p in summary["problems"])
     assert any("PES-2026-008: nessun file" in p for p in summary["problems"])
     assert any("PES-2026-009: più file" in p for p in summary["problems"])
 
     results = {row["predicted"]: row for row in db.q("SELECT * FROM eval_results")}
-    assert set(results) == {"DELIBERATION", "DETERMINATION", "OTHER", "NO_RESPONSE"}
-    assert results["NO_RESPONSE"]["extraction_id"] is None
+    assert set(results) == {"DELIBERATION", "DETERMINATION", "OTHER"}
     assert results["OTHER"]["extraction_id"] is not None
     assert {row["file_code"]: row["source_municipality"] for row in db.q("SELECT * FROM ground_truth")}[
         "PES-2026-001"] == "Pesaro"
@@ -192,15 +188,15 @@ def test_run_evaluation_end_to_end(env, tmp_path, monkeypatch):
     assert rows["PES-2026-001"]["citazione_trovata"] == "trovata"
     assert rows["PES-2026-002"]["citazione_trovata"] == "non trovata"
     assert rows["PES-2026-001"]["correct"] == "sì" and rows["PES-2026-003"]["correct"] == "no"
-    assert rows["PES-2026-004"]["predicted"] == "NO_RESPONSE" and "baseline" not in rows["PES-2026-004"]
+    assert "PES-2026-004" not in rows and "baseline" not in rows["PES-2026-001"]
     assert rows["PES-2026-001"]["pagine_lette"] == "tutte (1)" and rows["PES-2026-001"]["tentativi"] == "1"
     assert rows["PES-2026-001"]["latency_ms"] == "3"
     metrics = json.loads((out / "metrics.json").read_text(encoding="utf-8"))
-    assert metrics["runtime"]["input_tokens"] == 40 and metrics["runtime"]["latency_ms_median"] == 3
+    assert metrics["runtime"]["input_tokens"] == 30 and metrics["runtime"]["latency_ms_median"] == 3
     report = (out / "report.md").read_text(encoding="utf-8")
-    assert "aseline" not in report and "| ORDINANCE | 0 | 0 | 0 | 1 | 0 |" in report
+    assert "aseline" not in report and "| ORDINANCE | 0 | 0 | 0 | 1 |" in report
 
-    # Second run: saved predictions are reused, NO_RESPONSE is asked again.
+    # Second run: saved predictions are reused, the document without one is asked again.
     calls.clear()
     second = run_evaluation(db, settings, folder, gold, out=tmp_path / "out2", client=FakeClient(respond))
     assert len(calls) == 1 and second["runtime"]["reused_predictions"] == 3
@@ -225,3 +221,16 @@ def test_run_evaluation_split(env, tmp_path):
                              client=FakeClient(model))
     assert summary["pipeline"]["n"] == 1
     assert db.one("SELECT file_code FROM ground_truth")[0] == "B"
+
+
+def test_evaluate_reads_the_eval_folder_by_default(env, tmp_path, monkeypatch):
+    from albo.cli import main
+
+    settings, db = env
+    folder = settings.eval_dir / "eval_pdf"
+    folder.mkdir(parents=True)
+    make_pdf(folder / "CM_0001.pdf", DOCUMENTS["PES-2026-001"])
+    write_gold(settings.eval_dir / "ground_truth.csv", "id,comune,file,document_type\nCM_0001,Camerino,CM_0001.pdf,delibera\n")
+    monkeypatch.setattr("albo.llm.client.create_client", lambda settings: FakeClient(model))
+    main(["evaluate", "--out", str(tmp_path / "out")])
+    assert [row["predicted"] for row in db.q("SELECT predicted FROM eval_results")] == ["DELIBERATION"]

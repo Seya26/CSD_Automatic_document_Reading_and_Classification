@@ -119,7 +119,7 @@ CREATE TABLE IF NOT EXISTS eval_results (
     doc_id         TEXT NOT NULL REFERENCES ground_truth(doc_id),
     extraction_id  INTEGER REFERENCES extractions(id),   -- NULL = nessuna risposta salvata
     gold           TEXT NOT NULL,
-    predicted      TEXT NOT NULL,                        -- categoria o 'NO_RESPONSE'
+    predicted      TEXT NOT NULL,                        -- categoria proposta
     PRIMARY KEY (run_id, doc_id)
 );
 """

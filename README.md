@@ -57,8 +57,12 @@ una frase copiata parola per parola dal documento che la giustifica
 | Percorso | Contenuto | In git? |
 |---|---|---|
 | `data/input/inbox/` | i documenti nuovi da classificare: si svuota da sola | no |
-| `data/input/eval_pdf/` | i PDF/P7M della valutazione (non vengono mai tolti) | no |
-| `data/input/ground_truth.csv` | le categorie corrette (contiene nomi di privati) | no |
+| `data/input/eval/eval_pdf/` | i PDF/P7M della valutazione (non vengono mai tolti) | no |
+| `data/input/eval/ground_truth.csv` | le categorie corrette (contiene nomi di privati) | no |
+| `data/input/eval/ground_truth_backup.csv` | il CSV prima di togliere i documenti messi da parte (ognuna delle tre cartelle sotto ha le sue righe in `ground_truth_rows.csv`) | no |
+| `data/input/eval/ocr_pending/` | documenti senza testo (scansioni, immagini PNG), tolti dalla valutazione finché manca l'OCR | no |
+| `data/input/eval/duplicates/` | copie identiche di un altro documento della valutazione | no |
+| `data/input/eval/unsupported/` | formati che la pipeline non legge (es. `.rtf`) | no |
 | `data/work/albo.db` | database SQLite: documenti, testi, classificazioni, log | no |
 | `data/work/raw/` | copie interne dei PDF acquisiti | no |
 | `data/output/classified/<CATEGORIA>/` | i PDF classificati, divisi per categoria | no |
@@ -151,7 +155,7 @@ Il modello in uso compare nel log di ogni classificazione, ad esempio
 **Tutta la cartella** (consigliato per la demo):
 
 ```powershell
-.\.venv\Scripts\python.exe -m albo ingest-local --dir data\input\eval_pdf
+.\.venv\Scripts\python.exe -m albo ingest-local --dir data\input\eval\eval_pdf
 .\.venv\Scripts\python.exe -m albo preprocess
 .\.venv\Scripts\python.exe -m albo classify
 ```
@@ -208,7 +212,7 @@ Si apre `http://localhost:8501`:
 **Un solo documento**, con archiviazione in PostgreSQL:
 
 ```powershell
-.\.venv\Scripts\python.exe -m albo process-file data\input\eval_pdf\PES-2026-001.pdf
+.\.venv\Scripts\python.exe -m albo process-file data\input\eval\eval_pdf\CM_0001.pdf
 ```
 
 Se PostgreSQL non è attivo, la classificazione resta comunque salvata in
@@ -278,8 +282,11 @@ La valutazione confronta le categorie del modello con quelle corrette della
 ground truth:
 
 ```powershell
-.\.venv\Scripts\python.exe -m albo evaluate --dir data\input\eval_pdf --gold data\input\ground_truth.csv
+.\.venv\Scripts\python.exe -m albo evaluate
 ```
+
+Senza opzioni usa `data/input/eval/eval_pdf` e `data/input/eval/ground_truth.csv`;
+per un'altra cartella o un altro CSV si usano `--dir` e `--gold`.
 
 Per ogni riga del CSV il comando trova il file corrispondente, lo classifica con
 la pipeline vera (riutilizzando le classificazioni già salvate, salvo `--force`)
@@ -332,22 +339,21 @@ start "$($ultima.FullName)\predictions.csv"
 
 ### Significato delle misure
 
-`NO_RESPONSE` indica un documento per cui il modello non ha dato una risposta valida.
+Un documento per cui non si ottiene una categoria valida (testo non leggibile o
+risposta del modello non valida) non entra nelle metriche: viene segnalato con
+`ATTENZIONE` alla fine e nella sezione "Righe non valutate" del report, e viene
+ritentato alla valutazione successiva.
 
-- **Accuracy su tutti i documenti**: quanti documenti hanno la categoria giusta.
-  `NO_RESPONSE` conta come errore.
-- **Copertura**: su quanti documenti il modello ha dato una categoria (cioè
-  non `NO_RESPONSE`), giusta o sbagliata.
-- **Accuracy sui decisi**: quanti sono giusti tra i documenti su cui ha deciso.
+- **Accuracy**: quanti documenti hanno la categoria giusta.
 - **Precision** di una categoria: tra i documenti messi in quella categoria,
   quanti lo erano davvero. **Recall**: tra i documenti veri di quella categoria,
   quanti sono stati trovati. **F1**: media armonica delle due (0 se non definita).
 - **Macro-F1**: media degli F1 delle categorie presenti, così le categorie rare
   pesano quanto quelle frequenti.
-- **Matrice di confusione**: righe = categoria vera, colonne = categoria prevista
-  (compresa `NO_RESPONSE`); i numeri sulla diagonale sono i successi.
-- **Latenza** media e mediana per documento (somma dei tentativi), documenti
-  **riletti per intero** e **token** totali, se il provider li fornisce.
+- **Matrice di confusione**: righe = categoria vera, colonne = categoria
+  prevista; i numeri sulla diagonale sono i successi.
+- **Latenza** media e mediana per documento (somma dei tentativi) e **token**
+  totali, se il provider li fornisce.
 
 ## Con Docker Compose
 
@@ -355,8 +361,8 @@ Con Docker Desktop avviato, dalla cartella del progetto. La cartella `data` è
 montata nel container come `/app/data`; provider e modello si impostano nel `.env`.
 
 ```powershell
-docker compose run --rm --build pipeline process-file /app/data/input/eval_pdf/PES-2026-001.pdf
-docker compose run --rm pipeline evaluate --dir /app/data/input/eval_pdf --gold /app/data/input/ground_truth.csv
+docker compose run --rm --build pipeline process-file /app/data/input/eval/eval_pdf/CM_0001.pdf
+docker compose run --rm pipeline evaluate
 ```
 
 Compose avvia PostgreSQL 18 (database `adrc` nel volume `postgres-data`) e, con

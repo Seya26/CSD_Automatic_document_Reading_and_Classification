@@ -102,6 +102,11 @@ class Settings:
     def fewshot_file(self) -> Path:
         return self.config_dir / "fewshot.json"
 
+    @property
+    def eval_dir(self) -> Path:
+        """Evaluation set: eval_pdf/ with the documents and ground_truth.csv with their categories."""
+        return self.data_dir / "input" / "eval"
+
 
 def get_settings() -> Settings:
     data_dir = Path(os.environ.get("ALBO_DATA_DIR", "data")).resolve()
