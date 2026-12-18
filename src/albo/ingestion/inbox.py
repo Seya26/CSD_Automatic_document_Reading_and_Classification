@@ -42,3 +42,39 @@ def release_inbox_files(db: Database, settings: Settings, doc_id: str) -> int:
             continue
         db.run("DELETE FROM inbox_files WHERE path=?", (row["path"],))
     return removed
+
+
+INBOX_SUFFIXES = (".pdf", ".p7m")
+
+
+def add_to_inbox(settings: Settings, name: str, data: bytes) -> tuple[Path, bool]:
+    """Save an uploaded PDF (or signed .p7m) in the inbox, where the next classification picks it up.
+
+    Returns (path, added); added is False when the inbox already holds a file with the same name and
+    the same bytes. A different file with the same name is saved as "name (2).pdf", and so on.
+    Raises ValueError for a file that is not a PDF or a P7M containing one."""
+    from .p7m import extract_p7m, is_pdf
+
+    filename = Path(name.replace("\\", "/")).name.strip()  # never a path outside the inbox
+    stem, suffix = Path(filename).stem, Path(filename).suffix.lower()
+    if not stem or suffix not in INBOX_SUFFIXES:
+        raise ValueError(f"{name}: only PDF or P7M files can be added to the inbox")
+    if not is_pdf(data):
+        extract_p7m(data)  # ValueError with the reason when it does not contain a PDF
+
+    inbox = settings.inbox_dir
+    inbox.mkdir(parents=True, exist_ok=True)
+    path, copy = inbox / f"{stem}{suffix}", 1
+    while path.exists():
+        if path.is_file() and path.read_bytes() == data:
+            return path, False
+        copy += 1
+        path = inbox / f"{stem} ({copy}){suffix}"
+    # Written under a name the inbox ignores, then renamed: a half-written file is never imported.
+    partial = inbox / f".{path.name}.{hashlib.sha256(data).hexdigest()[:8]}.part"
+    try:
+        partial.write_bytes(data)
+        partial.replace(path)
+    finally:
+        partial.unlink(missing_ok=True)
+    return path, True

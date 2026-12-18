@@ -319,6 +319,40 @@ def run_classification(settings, db: Database) -> str:
     return ("warning:" if results["error"] or ingested["skipped"] else "success:") + summary
 
 
+def save_uploads(settings, uploads) -> str:
+    """Put the uploaded files in the inbox; returns a "kind:text" message like run_classification."""
+    from albo.ingestion.inbox import add_to_inbox
+
+    added, present, rejected = [], [], []
+    for upload in uploads:
+        try:
+            path, new = add_to_inbox(settings, upload.name, upload.getvalue())
+        except ValueError as exc:
+            rejected.append(f"{upload.name} ({exc})")
+            continue
+        (added if new else present).append(path.name)
+    parts = []
+    if added:
+        parts.append(f"{len(added)} file{'s' if len(added) != 1 else ''} added to the inbox: {', '.join(added)}")
+    if present:
+        parts.append(f"Already in the inbox: {', '.join(present)}")
+    if rejected:
+        parts.append(f"Not added: {'; '.join(rejected)}")
+    return ("warning:" if rejected or not added else "success:") + ". ".join(parts) + "."
+
+
+def upload_panel(settings) -> None:
+    """Upload PDF or P7M files into the inbox. The uploader gets a new key after each save, so it empties."""
+    key = f"upload-{st.session_state.get('upload_round', 0)}"
+    with st.expander("Upload documents", icon=":material/upload_file:", expanded=not files_in(settings.inbox_dir)):
+        uploads = st.file_uploader("PDF or P7M files", type=["pdf", "p7m"], accept_multiple_files=True,
+                                   key=key, label_visibility="collapsed")
+        if st.button("Add to inbox", icon=":material/move_to_inbox:", disabled=not uploads, key="add-to-inbox"):
+            st.session_state["last_run"] = save_uploads(settings, uploads)
+            st.session_state["upload_round"] = st.session_state.get("upload_round", 0) + 1
+            st.rerun()
+
+
 # ---- pages ---------------------------------------------------------------------------------
 
 def inbox_page() -> None:
@@ -336,9 +370,11 @@ def inbox_page() -> None:
                     disabled=not files, width="stretch"):
         st.session_state["last_run"] = run_classification(settings, db)
         st.rerun()
+    upload_panel(settings)
 
     if not files:
-        st.info("The inbox is empty. Copy PDF or P7M files into this folder: they appear here automatically.")
+        st.info("The inbox is empty. Upload PDF or P7M files above, or copy them into the inbox folder: "
+                "they appear here automatically.")
         return
     view = st.segmented_control("View", ["Previews", "Table"], default="Previews", key="inbox_view",
                                 label_visibility="collapsed")
